@@ -397,8 +397,9 @@ private:
 	stream_created(void *data, zkde_screencast_stream_unstable_v1 *, uint32_t node)
 	{
 		auto *s = static_cast<Stream *>(data);
-		// Prefer the object serial (v6+): node ids can be reused.
-		std::string target = s->serial.empty() ? std::to_string(node) : s->serial;
+		// The serial arrives before this event, from Plasma 6.7 (protocol version 6).
+		StreamTarget target = s->serial.empty() ? StreamTarget{std::to_string(node), false}
+		                                        : StreamTarget{s->serial, true};
 		if (s->self->events_.stream_ready) {
 			s->self->events_.stream_ready(s->screen, s->self->core_, target);
 		}
@@ -412,11 +413,13 @@ private:
 		s->self->drop_stream(s, "failed");
 	}
 
+#ifdef ZKDE_SCREENCAST_STREAM_UNSTABLE_V1_SERIAL_SINCE_VERSION
 	static void
 	stream_serial(void *data, zkde_screencast_stream_unstable_v1 *, uint32_t hi, uint32_t lo)
 	{
 		static_cast<Stream *>(data)->serial = std::to_string((uint64_t(hi) << 32) | lo);
 	}
+#endif
 
 	static constexpr wl_registry_listener kRegistry = {global, global_remove};
 	static constexpr wl_output_listener kOutput = {
@@ -452,7 +455,9 @@ private:
 	    .closed = stream_closed,
 	    .created = stream_created,
 	    .failed = stream_failed,
+#ifdef ZKDE_SCREENCAST_STREAM_UNSTABLE_V1_SERIAL_SINCE_VERSION
 	    .serial = stream_serial,
+#endif
 	};
 
 	pw_context *context_;

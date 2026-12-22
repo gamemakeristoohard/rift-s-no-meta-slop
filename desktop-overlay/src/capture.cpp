@@ -58,7 +58,7 @@ format_pods(spa_pod_builder *b, const std::vector<uint64_t> &modifiers, uint32_t
 
 } // namespace
 
-Capture::Capture(pw_core *core, Gpu &gpu, const std::string &target_object, uint32_t max_fps, FrameFn on_frame)
+Capture::Capture(pw_core *core, Gpu &gpu, const StreamTarget &target, uint32_t max_fps, FrameFn on_frame)
     : gpu_(gpu), on_frame_(std::move(on_frame)), max_fps_(max_fps)
 {
 	static const pw_stream_events events = {
@@ -69,9 +69,14 @@ Capture::Capture(pw_core *core, Gpu &gpu, const std::string &target_object, uint
 	    .remove_buffer = on_remove_buffer,
 	    .process = on_process,
 	};
+	// target.object takes a serial or a node name, never a node id; ids go in node.target, which
+	// PipeWire deprecates but still sets itself for a pw_stream_connect() target id.
+	// Without the last two, the session manager links another video source, such as a webcam, if
+	// it does not know the node; with them it waits for the node.
 	pw_properties *props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture",
-	                                         PW_KEY_MEDIA_ROLE, "Screen", PW_KEY_TARGET_OBJECT,
-	                                         target_object.c_str(), nullptr);
+	                                         PW_KEY_MEDIA_ROLE, "Screen",
+	                                         target.is_serial ? "target.object" : "node.target", target.id.c_str(),
+	                                         "node.dont-fallback", "true", "node.linger", "true", nullptr);
 	stream_ = pw_stream_new(core, "rifts-desktop", props);
 	if (!stream_) {
 		failed_ = true;

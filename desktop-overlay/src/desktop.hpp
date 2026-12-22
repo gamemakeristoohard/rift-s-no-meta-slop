@@ -21,11 +21,20 @@ struct Screen
 	int width = 0, height = 0; // logical size; pointer coordinates use this space
 };
 
+//! The PipeWire node of a stream. Object serials are never reused, so they are preferred,
+//! but KWin before Plasma 6.7 and some portals send only the node id. The two number
+//! spaces differ: a node id passed off as a serial finds no node, or the wrong one.
+struct StreamTarget
+{
+	std::string id;
+	bool is_serial = false;
+};
+
 struct DesktopEvents
 {
 	std::function<void()> screens_changed;
-	//! A stream for `screen` is ready: connect to `target_object` on `core`.
-	std::function<void(const std::string &screen, pw_core *core, const std::string &target_object)> stream_ready;
+	//! A stream for `screen` is ready: connect to `target` on `core`.
+	std::function<void(const std::string &screen, pw_core *core, const StreamTarget &target)> stream_ready;
 	std::function<void(const std::string &screen)> stream_closed;
 };
 

@@ -263,7 +263,8 @@ struct Tab
 	vr::VROverlayHandle_t thumb = vr::k_ulOverlayHandleInvalid;
 	std::unique_ptr<Capture> capture;
 	bool requested = false;
-	Clock::time_point retry_at;
+	Clock::time_point requested_at, retry_at;
+	bool stalled_logged = false, shown_logged = false;
 	uint32_t width = 0, height = 0; // current texture size
 	uint64_t frames = 0, frames_at_stats = 0;
 	bool texture_error_logged = false;
@@ -338,7 +339,7 @@ public:
 
 		DesktopEvents events;
 		events.screens_changed = [this] { screens_dirty_ = true; };
-		events.stream_ready = [this](const std::string &s, pw_core *core, const std::string &target) {
+		events.stream_ready = [this](const std::string &s, pw_core *core, const StreamTarget &target) {
 			stream_ready(s, core, target);
 		};
 		events.stream_closed = [this](const std::string &s) {
@@ -622,7 +623,7 @@ private:
 	}
 
 	void
-	stream_ready(const std::string &screen, pw_core *core, const std::string &target)
+	stream_ready(const std::string &screen, pw_core *core, const StreamTarget &target)
 	{
 		Tab *t = tab(screen);
 		if (!t || !t->requested) {
@@ -651,6 +652,12 @@ private:
 		}
 		if (e != vr::VROverlayError_None) return;
 		t.frames++;
+		t.stalled_logged = false;
+		if (!t.shown_logged) {
+			fprintf(stderr, "rifts-desktop: showing %s (%ux%u %s)\n", t.screen.name.c_str(), t.width, t.height,
+			        t.capture && t.capture->dmabuf() ? "dmabuf" : "shm");
+			t.shown_logged = true;
+		}
 		if (!opt_.dump.empty() && !dumped_) {
 			dumped_ = true;
 			std::vector<uint8_t> bgra;
@@ -695,8 +702,24 @@ private:
 				t.requested = false;
 				t.retry_at = now + std::chrono::seconds(2);
 			}
+			// An unlinked stream reports no error: the tab would just stay empty. This stays
+			// off while a portal is waiting for the user's approval, which is also silent.
+			if (t.requested && !strcmp(desktop_->name(), "kwin") && !(t.capture && t.capture->negotiated()) &&
+			    now - t.requested_at > std::chrono::seconds(5)) {
+				if (!t.stalled_logged) {
+					fprintf(stderr, "rifts-desktop: no picture from %s after 5 s (%s); retrying\n",
+					        t.screen.name.c_str(),
+					        t.capture ? "PipeWire did not link the stream" : "KWin sent no stream");
+					t.stalled_logged = true;
+				}
+				t.capture.reset();
+				desktop_->stop(t.screen.name);
+				t.requested = false;
+				t.retry_at = now + std::chrono::seconds(2);
+			}
 			if (want && !t.requested && now >= t.retry_at) {
 				t.requested = true;
+				t.requested_at = now;
 				desktop_->start(t.screen.name);
 			} else if (!want && t.requested) {
 				release_buttons(t);

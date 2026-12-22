@@ -99,7 +99,7 @@ public:
 		stage_ = Stage::Idle;
 		devices_ = 0;
 		denied_ = false;
-		target_.clear();
+		target_ = {};
 	}
 
 	void pointer(const std::string &, double x, double y) override
@@ -223,7 +223,7 @@ private:
 		if (sd_bus_message_enter_container(m, 'a', "(ua{sv})") <= 0) return;
 		if (sd_bus_message_enter_container(m, 'r', "ua{sv}") > 0) {
 			sd_bus_message_read(m, "u", &node_);
-			target_ = std::to_string(node_);
+			target_ = {std::to_string(node_), false};
 			sd_bus_message_enter_container(m, 'a', "{sv}");
 			while (sd_bus_message_enter_container(m, 'e', "sv") > 0) {
 				const char *key = nullptr, *sig = nullptr;
@@ -236,7 +236,7 @@ private:
 				} else if (key && sig && !strcmp(key, "pipewire-serial") && !strcmp(sig, "t")) {
 					uint64_t serial;
 					sd_bus_message_enter_container(m, 'v', "t"); sd_bus_message_read(m, "t", &serial);
-					target_ = std::to_string(serial); sd_bus_message_exit_container(m);
+					target_ = {std::to_string(serial), true}; sd_bus_message_exit_container(m);
 				} else sd_bus_message_skip(m, "v");
 				sd_bus_message_exit_container(m);
 			}
@@ -280,7 +280,7 @@ private:
 		} else if (self.stage_ == Stage::Devices) self.request(Stage::Sources);
 		else if (self.stage_ == Stage::Sources) self.request(Stage::Start);
 		else if (self.stage_ == Stage::Start) {
-			if (self.target_.empty()) self.fail("no shared monitor");
+			if (self.target_.id.empty()) self.fail("no shared monitor");
 			else self.request(Stage::Open);
 		}
 		return 0;
@@ -328,7 +328,8 @@ private:
 	bool denied_ = false, remote_ = false, remote_persistence_ = false, cast_persistence_ = false;
 	uint32_t cursor_mode_ = 1, node_ = 0, devices_ = 0, sequence_ = 0;
 	int width_ = 1920, height_ = 1080;
-	std::string owner_, session_, request_path_, target_, token_, token_path_;
+	std::string owner_, session_, request_path_, token_, token_path_;
+	StreamTarget target_;
 };
 } // namespace
 

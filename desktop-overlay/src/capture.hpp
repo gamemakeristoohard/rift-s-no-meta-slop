@@ -4,6 +4,7 @@
 // Vulkan without CPU copies) and falls back to SHM if import is impossible.
 #pragma once
 
+#include "desktop.hpp"
 #include "gpu.hpp"
 
 #include <pipewire/pipewire.h>
@@ -20,7 +21,7 @@ public:
 	//! only valid during the call.
 	using FrameFn = std::function<void(GpuImage &image)>;
 
-	Capture(pw_core *core, Gpu &gpu, const std::string &target_object, uint32_t max_fps, FrameFn on_frame);
+	Capture(pw_core *core, Gpu &gpu, const StreamTarget &target, uint32_t max_fps, FrameFn on_frame);
 	~Capture();
 	Capture(const Capture &) = delete;
 	Capture &
@@ -30,6 +31,12 @@ public:
 	failed() const
 	{
 		return failed_;
+	}
+	//! The desktop agreed on a picture format, so the stream reached its node.
+	bool
+	negotiated() const
+	{
+		return width_ != 0;
 	}
 	bool
 	dmabuf() const
