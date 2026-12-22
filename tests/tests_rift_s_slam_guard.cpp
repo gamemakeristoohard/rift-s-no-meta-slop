@@ -470,6 +470,59 @@ TEST_CASE("Steadiness separates SLAM jumps from head motion")
 	}
 }
 
+TEST_CASE("Head smoothing calms a still head without trailing a moving one")
+{
+	rift_s_head_smoother s = {};
+	int64_t ts = 1000 * MS;
+	const float dt = FRAME / 1e9f;
+	auto feed = [&](xrt_vec3 p, xrt_vec3 v, float hz = 2) {
+		ts += FRAME;
+		return rift_s_head_smoother_update(&s, hz, true, &p, &v, ts);
+	};
+	auto noise = [](int i) { return (float)(0.0005 * sin(i * 1.7)); };
+
+	SECTION("off by default leaves every position alone")
+	{
+		for (int i = 0; i < 90; i++) CHECK(feed({noise(i), 1.6f, 0}, {0, 0, 0}, 0).x == noise(i));
+	}
+	SECTION("still head")
+	{
+		double raw = 0, smooth = 0;
+		for (int i = 0; i < 900; i++) {
+			float out = feed({noise(i), 1.6f, 0}, {0, 0, 0}).x;
+			if (i < 90) continue;
+			raw += noise(i) * noise(i);
+			smooth += out * out;
+		}
+		CHECK(sqrt(smooth / raw) < 0.25);
+	}
+	SECTION("slow, fast and mispredicted motion")
+	{
+		for (float speed : {0.05f, 0.2f, 1.0f}) {
+			float x = 0;
+			s = {};
+			for (int i = 0; i < 90; i++, x += speed * dt) CHECK(fabsf(feed({x, 1.6f, 0}, {speed, 0, 0}).x - x) < 1e-4f);
+		}
+		float x = 0;
+		for (int i = 0; i < 90; i++, x += 0.1f * dt) {
+			CHECK(fabsf(feed({x, 1.6f, 0}, {0, 0, 0}).x - x) <= RIFT_S_HEAD_SMOOTHING_LEASH_M + 1e-5f);
+		}
+	}
+	SECTION("repeated and older queries do not move the estimate; a loss starts over")
+	{
+		xrt_vec3 p = {0, 1.6f, 0}, still = {0, 0, 0}, other = {0.001f, 1.6f, 0};
+		for (int i = 0; i < 30; i++) feed(p, still);
+		rift_s_head_smoother before = s;
+		rift_s_head_smoother_update(&s, 2, true, &other, &still, ts);
+		rift_s_head_smoother_update(&s, 2, true, &other, &still, ts - 5 * MS);
+		CHECK(s.position.x == before.position.x);
+		CHECK(s.ts_ns == before.ts_ns);
+		CHECK(rift_s_head_smoother_update(&s, 2, false, &other, &still, ts + MS).x == other.x);
+		CHECK_FALSE(s.active);
+		CHECK(feed({1, 1.6f, 0}, still).x == 1);
+	}
+}
+
 TEST_CASE("Source guard ignores duplicate and historical timestamps")
 {
 	Sim s;

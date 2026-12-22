@@ -278,6 +278,36 @@ rift_s_slam_feature_gate_update(struct rift_s_slam_feature_gate *gate,
                                 int blind_count,
                                 int64_t ts_ns);
 
+//! The smoothed head position never trails the tracked one by more than this.
+#define RIFT_S_HEAD_SMOOTHING_LEASH_M 0.003f
+//! Smoothing fades out up to this head speed.
+#define RIFT_S_HEAD_SMOOTHING_MAX_SPEED_MPS 0.25f
+//! Queries farther apart than this start over.
+#define RIFT_S_HEAD_SMOOTHING_MAX_GAP_NS (100LL * 1000LL * 1000LL)
+
+//! Position smoothing for a head that stands still.
+struct rift_s_head_smoother
+{
+	bool active;
+	struct xrt_vec3 position;
+	int64_t ts_ns;
+};
+
+/*!
+ * Smooth a tracked head position. The estimate moves along with @p velocity and is pulled towards
+ * @p position, so steady motion adds no lag.
+ *
+ * @param cutoff_hz Cutoff frequency for a still head; 0 or less leaves the position alone.
+ * @param tracked   Whether @p position is tracked. An untracked one starts over.
+ */
+struct xrt_vec3
+rift_s_head_smoother_update(struct rift_s_head_smoother *s,
+                            float cutoff_hz,
+                            bool tracked,
+                            const struct xrt_vec3 *position,
+                            const struct xrt_vec3 *velocity,
+                            int64_t ts_ns);
+
 #ifdef __cplusplus
 }
 #endif

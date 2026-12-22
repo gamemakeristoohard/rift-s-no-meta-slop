@@ -140,6 +140,8 @@ struct rift_s_tracker
 	struct rift_s_slam_feature_gate feature_gate;
 	//! Whether the latest SLAM samples move like a head; decides the gate at low counts. Under @ref mutex.
 	struct rift_s_slam_steadiness steadiness;
+	//! Optional smoothing of the displayed head position. Under @ref mutex.
+	struct rift_s_head_smoother smoother;
 	//! When the feature gate last reported a loss. Under @ref mutex.
 	timepoint_ns features_lost_ns;
 	//! Under @ref mutex.

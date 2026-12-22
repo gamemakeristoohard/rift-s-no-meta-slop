@@ -153,6 +153,9 @@ DEBUG_GET_ONCE_BOOL_OPTION(rift_s_slam, "RIFT_S_SLAM", true)
 //! Fewer SLAM features than this hold the head position even while SLAM is steady. 20 holds it for any low count.
 DEBUG_GET_ONCE_NUM_OPTION(rift_s_slam_min_features, "RIFT_S_SLAM_MIN_FEATURES", RIFT_S_SLAM_FEATURES_BLIND)
 
+//! Smooth the position of a head standing still with this cutoff in Hz. 0 is off; lower is smoother.
+DEBUG_GET_ONCE_FLOAT_OPTION(rift_s_head_smoothing_hz, "RIFT_S_HEAD_SMOOTHING_HZ", 0.0f)
+
 //! Specifies whether the user wants to use the hand tracker.
 DEBUG_GET_ONCE_BOOL_OPTION(rift_s_handtracking, "RIFT_S_HANDTRACKING", true)
 
@@ -1397,6 +1400,12 @@ rift_s_tracker_get_tracked_pose(struct rift_s_tracker *t,
 			imu_relation.relation_flags =
 			    (enum xrt_space_relation_flags)(held_flags | XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
 			                                    XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT);
+		}
+		if (pose == RIFT_S_TRACKER_POSE_DEVICE) {
+			imu_relation.pose.position = rift_s_head_smoother_update(
+			    &t->smoother, debug_get_float_option_rift_s_head_smoothing_hz(),
+			    (imu_relation.relation_flags & XRT_SPACE_RELATION_POSITION_TRACKED_BIT) != 0,
+			    &imu_relation.pose.position, &imu_relation.linear_velocity, (int64_t)at_timestamp_ns);
 		}
 		if (pose == RIFT_S_TRACKER_POSE_DEVICE || !t->have_published_imu_pose) {
 			t->published_imu_pose = imu_relation.pose;

@@ -546,3 +546,40 @@ rift_s_slam_feature_gate_update(struct rift_s_slam_feature_gate *gate,
 	}
 	return RIFT_S_SLAM_FEATURES_NO_CHANGE;
 }
+
+struct xrt_vec3
+rift_s_head_smoother_update(struct rift_s_head_smoother *s,
+                            float cutoff_hz,
+                            bool tracked,
+                            const struct xrt_vec3 *position,
+                            const struct xrt_vec3 *velocity,
+                            int64_t ts_ns)
+{
+	float speed = m_vec3_len(*velocity);
+	if (!(cutoff_hz > 0) || !tracked || !isfinite(speed) || !isfinite(m_vec3_len(*position))) {
+		s->active = false;
+		return *position;
+	}
+	// Compositor queries can repeat or step back a little; answer those without moving the estimate.
+	bool advance = !s->active || ts_ns > s->ts_ns;
+	if (!s->active || ts_ns - s->ts_ns > RIFT_S_HEAD_SMOOTHING_MAX_GAP_NS ||
+	    s->ts_ns - ts_ns > RIFT_S_HEAD_SMOOTHING_MAX_GAP_NS) {
+		*s = (struct rift_s_head_smoother){.active = true, .position = *position, .ts_ns = ts_ns};
+		return *position;
+	}
+	float dt = (float)(ts_ns - s->ts_ns) / 1e9f;
+	struct xrt_vec3 estimate = m_vec3_add(s->position, m_vec3_mul_scalar(*velocity, dt));
+	struct xrt_vec3 error = m_vec3_sub(*position, estimate);
+	float keep = advance ? expf(-2 * (float)M_PI * cutoff_hz * dt) : 1.0f;
+	keep *= fmaxf(0.0f, 1.0f - speed / RIFT_S_HEAD_SMOOTHING_MAX_SPEED_MPS);
+	float trail = m_vec3_len(error) * keep;
+	if (trail > RIFT_S_HEAD_SMOOTHING_LEASH_M) {
+		keep *= RIFT_S_HEAD_SMOOTHING_LEASH_M / trail;
+	}
+	struct xrt_vec3 out = m_vec3_sub(*position, m_vec3_mul_scalar(error, keep));
+	if (advance) {
+		s->position = out;
+		s->ts_ns = ts_ns;
+	}
+	return out;
+}
