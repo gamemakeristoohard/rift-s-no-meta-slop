@@ -261,6 +261,9 @@ brightness_to_expgain(struct u_autoexpgain *aeg, float brightness, float *out_ex
 	struct step steps_t[] = {{0, 120, 16},      {0.15, 4500, 16}, {0.5, 4500, 127},
 	                         {0.55, 6000, 127}, {0.9, 6000, 255}, {1, 9000, 255}};
 	struct step steps_dr[] = {{0, 120, 16}, {0.3, 9000, 16}, {1.0, 9000, 255}};
+	// Equal to steps_t up to 4500 us at gain 127. Past that, a dim image gets its light from
+	// exposure first: gain amplifies sensor noise too, which hides weak corners.
+	struct step steps_dim[] = {{0, 120, 16}, {0.15, 4500, 16}, {0.5, 4500, 127}, {0.85, 13900, 127}, {1, 13900, 255}};
 
 	// Select the steps table to use based on our strategy/objective
 	struct step *steps = NULL;
@@ -271,6 +274,9 @@ brightness_to_expgain(struct u_autoexpgain *aeg, float brightness, float *out_ex
 	} else if (aeg->strategy == U_AEG_STRATEGY_DYNAMIC_RANGE) {
 		steps = steps_dr;
 		steps_count = sizeof(steps_dr) / sizeof(struct step);
+	} else if (aeg->strategy == U_AEG_STRATEGY_DIM_TRACKING) {
+		steps = steps_dim;
+		steps_count = sizeof(steps_dim) / sizeof(struct step);
 	} else {
 		AEG_ASSERT(false, "Unexpected strategy=%d", aeg->strategy);
 	}
@@ -357,7 +363,7 @@ get_score(struct u_autoexpgain *aeg, struct xrt_frame *xf)
 	// Score that tries to make the mean reach a `target_mean`.
 
 	float target_mean = -1;
-	if (aeg->strategy == U_AEG_STRATEGY_TRACKING) {
+	if (aeg->strategy == U_AEG_STRATEGY_TRACKING || aeg->strategy == U_AEG_STRATEGY_DIM_TRACKING) {
 		// We are not that much interested in using the full dynamic range for tracking
 		// so we prefer a darkish image because that reduces exposure and gain.
 		target_mean = LEVELS / 4;
@@ -385,7 +391,7 @@ update_brightness(struct u_autoexpgain *aeg, struct xrt_frame *xf)
 	}
 
 	float target_score = 0;
-	if (aeg->strategy == U_AEG_STRATEGY_TRACKING) {
+	if (aeg->strategy == U_AEG_STRATEGY_TRACKING || aeg->strategy == U_AEG_STRATEGY_DIM_TRACKING) {
 		target_score = -aeg->threshold; // Makes 0 the right bound of our "good enugh" range
 	} else if (aeg->strategy == U_AEG_STRATEGY_DYNAMIC_RANGE) {
 		target_score = 0;
@@ -432,7 +438,7 @@ u_autoexpgain_create(enum u_aeg_strategy strategy, bool enabled_from_start, int 
 	aeg->overshoots = 0;
 	aeg->strategy = strategy;
 	aeg->strategy_combo.count = U_AEG_STRATEGY_COUNT;
-	aeg->strategy_combo.options = "Tracking\0Dynamic Range\0\0";
+	aeg->strategy_combo.options = "Tracking\0Dynamic Range\0Dim Tracking\0\0";
 	aeg->strategy_combo.value = (int *)&aeg->strategy;
 
 	aeg->histogram_ui.values = aeg->histogram;

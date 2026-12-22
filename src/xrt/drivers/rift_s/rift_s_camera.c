@@ -47,6 +47,9 @@
 //! Specifies whether the user wants to enable autoexposure from the start.
 DEBUG_GET_ONCE_BOOL_OPTION(rift_s_autoexposure, "RIFT_S_AUTOEXPOSURE", true)
 
+//! In dim rooms, expose SLAM frames for up to 14 ms before raising the gain. False stops at 9 ms, after full gain.
+DEBUG_GET_ONCE_BOOL_OPTION(rift_s_long_exposure, "RIFT_S_LONG_EXPOSURE", true)
+
 // Save up to ten raw LED frames, one per second, to an existing directory.
 DEBUG_GET_ONCE_OPTION(rift_s_controller_dump_dir, "RIFT_S_CONTROLLER_DUMP_DIR", NULL)
 
@@ -97,7 +100,7 @@ struct rift_s_camera_finder
 };
 
 static void
-update_expgain(struct rift_s_camera *cam, struct xrt_frame *xf);
+update_expgain(struct rift_s_camera *cam, struct xrt_frame *xf, int max_exposure);
 
 static void
 receive_cam_frame(struct xrt_frame_sink *sink, struct xrt_frame *xf);
@@ -209,7 +212,9 @@ rift_s_camera_create(struct xrt_prober *xp,
 
 	bool enable_aeg = debug_get_bool_option_rift_s_autoexposure();
 	int frame_delay = 2; // Exposure updates take effect on the 2nd frame after sending
-	cam->aeg = u_autoexpgain_create(U_AEG_STRATEGY_TRACKING, enable_aeg, frame_delay);
+	enum u_aeg_strategy strategy =
+	    debug_get_bool_option_rift_s_long_exposure() ? U_AEG_STRATEGY_DIM_TRACKING : U_AEG_STRATEGY_TRACKING;
+	cam->aeg = u_autoexpgain_create(strategy, enable_aeg, frame_delay);
 
 	u_sink_debug_init(&cam->debug_sinks[0]);
 	u_sink_debug_init(&cam->debug_sinks[1]);
@@ -343,19 +348,7 @@ crop_guards_valid(const struct xrt_frame *xf, struct xrt_rect roi)
 static int
 get_y_offset(struct rift_s_camera *cam, enum rift_s_camera_id cam_id, struct rift_s_frame_metadata *row_data)
 {
-	/* There's a magic formula for computing the vertical offset of each camera view
-	 * based on exposure, due to some internals of the headset. This formula extracted
-	 * through trial and error */
-	int exposure = row_data->exposure[cam_id];
-	int y_offset = (exposure + 275) / 38;
-
-	if (y_offset > 375) {
-		y_offset = 375;
-	} else if (y_offset < 8) {
-		y_offset = 8;
-	}
-
-	return y_offset;
+	return rift_s_slam_crop_y(row_data->exposure[cam_id]);
 }
 
 static struct xrt_frame *
@@ -539,7 +532,7 @@ receive_cam_frame(struct xrt_frame_sink *sink, struct xrt_frame *xf)
 
 		/* Update the exposure for all cameras based on the auto exposure for the left camera view */
 		//! @todo Update expgain independently for each camera like in WMR
-		update_expgain(cam, frames[0]);
+		update_expgain(cam, frames[0], rift_s_slam_max_exposure(xf->height, frames[0]->height));
 
 		rift_s_tracker_push_slam_frames(cam->tracker, frame_ts_ns, frames);
 
@@ -575,7 +568,7 @@ out:
 }
 
 static void
-update_expgain(struct rift_s_camera *cam, struct xrt_frame *xf)
+update_expgain(struct rift_s_camera *cam, struct xrt_frame *xf, int max_exposure)
 {
 	if (!cam->manual_control && xf != NULL) {
 		u_autoexpgain_update(cam->aeg, xf);
@@ -584,7 +577,7 @@ update_expgain(struct rift_s_camera *cam, struct xrt_frame *xf)
 		uint8_t new_target_gain;
 
 		new_target_exposure =
-		    CLAMP(u_autoexpgain_get_exposure(cam->aeg), RIFT_S_MIN_EXPOSURE, RIFT_S_MAX_EXPOSURE);
+		    CLAMP(u_autoexpgain_get_exposure(cam->aeg), RIFT_S_MIN_EXPOSURE, MIN(max_exposure, RIFT_S_MAX_EXPOSURE));
 		new_target_gain = CLAMP(u_autoexpgain_get_gain(cam->aeg), RIFT_S_MIN_GAIN, RIFT_S_MAX_GAIN);
 
 		if (cam->target_exposure != new_target_exposure || cam->target_gain != new_target_gain) {

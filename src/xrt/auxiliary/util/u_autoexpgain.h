@@ -21,6 +21,7 @@ enum u_aeg_strategy
 {
 	U_AEG_STRATEGY_TRACKING = 0,  //!< Lower exposure and gain at the cost of darker images.
 	U_AEG_STRATEGY_DYNAMIC_RANGE, //!< Tries to maximize the image information
+	U_AEG_STRATEGY_DIM_TRACKING,  //!< Like tracking, but in the dark exposes for longer before it adds gain noise
 	U_AEG_STRATEGY_COUNT
 };
 

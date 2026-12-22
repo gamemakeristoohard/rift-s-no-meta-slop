@@ -90,6 +90,28 @@ rift_s_metadata_extract(
 	return rift_s_metadata_decode(raw, out);
 }
 
+// The headset delays each camera view by its exposure, about 38 us per row. Found by trial and error.
+#define RIFT_S_SLAM_CROP_MAX_Y 375
+
+static inline int
+rift_s_slam_crop_y(int exposure)
+{
+	int y = (exposure + 275) / 38;
+	return y > RIFT_S_SLAM_CROP_MAX_Y ? RIFT_S_SLAM_CROP_MAX_Y : y < 8 ? 8 : y;
+}
+
+//! Longest exposure whose view of @p view_height rows still fits a raw frame, or 0 when none does.
+static inline int
+rift_s_slam_max_exposure(uint32_t frame_height, uint32_t view_height)
+{
+	if (frame_height < view_height + 8) {
+		return 0;
+	}
+	uint32_t y = frame_height - view_height;
+	y = y > RIFT_S_SLAM_CROP_MAX_Y ? RIFT_S_SLAM_CROP_MAX_Y : y;
+	return (int)(38 * (y + 1) - 275 - 1);
+}
+
 // Unsigned subtraction accepts 65535 -> 0. Half-range jumps indicate a reset/backwards counter.
 static inline bool
 rift_s_metadata_counter_delta(uint16_t previous, uint16_t current, uint16_t *missing)

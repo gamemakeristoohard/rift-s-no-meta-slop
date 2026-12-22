@@ -7,6 +7,7 @@ extern "C" {
 #include "rift_s_protocol.h"
 #include "rift_s_radio.h"
 #include "rift_s_haptics.h"
+#include "util/u_autoexpgain.h"
 #include "util/u_logging.h"
 }
 #include <array>
@@ -456,4 +457,87 @@ TEST_CASE("Rift S camera rotation correction turns the camera in its own frame a
 		CHECK(rift_s_rotate_camera_calibration(&block, bad) == -1);
 		CHECK(std::memcmp(&block, &factory, sizeof(block)) == 0);
 	}
+}
+
+TEST_CASE("SLAM exposure limit keeps the delayed camera view inside the raw frame")
+{
+	CHECK(rift_s_slam_crop_y(0) == 8);
+	CHECK(rift_s_slam_crop_y(9000) == 244);
+	CHECK(rift_s_slam_crop_y(14022) == 375);
+	CHECK(rift_s_slam_max_exposure(480, 480) == 0);
+	// Tall enough frames allow every exposure the camera takes.
+	CHECK(rift_s_slam_max_exposure(1000, 480) >= 13900);
+	for (uint32_t height = 488; height < 1000; height++) {
+		int longest = rift_s_slam_max_exposure(height, 480);
+		CHECK(rift_s_slam_crop_y(longest) + 480 <= (int)height);
+		if (height < 480 + RIFT_S_SLAM_CROP_MAX_Y) {
+			CHECK(rift_s_slam_crop_y(longest + 1) + 480 > (int)height);
+		}
+	}
+}
+
+namespace {
+struct aeg_result
+{
+	float exposure, gain, mean;
+	int changes; //!< Exposure or gain changes in the last second.
+};
+
+//! Runs auto exposure at 30 Hz on a camera whose settings take effect two frames later.
+aeg_result
+run_aeg(enum u_aeg_strategy strategy, double light)
+{
+	struct u_autoexpgain *aeg = u_autoexpgain_create(strategy, true, 2);
+	std::vector<uint8_t> data(640 * 480);
+	struct xrt_frame xf = {};
+	xf.width = xf.stride = 640;
+	xf.height = 480;
+	xf.size = data.size();
+	xf.data = data.data();
+	xf.format = XRT_FORMAT_L8;
+	std::array<double, 3> applied;
+	applied.fill(u_autoexpgain_get_exposure(aeg) * u_autoexpgain_get_gain(aeg));
+	aeg_result r = {};
+	for (int frame = 0; frame < 300; frame++) {
+		for (uint32_t i = 0; i < data.size(); i++) {
+			// A ramp of surface brightness from 0.2 to 1.8 times the average.
+			double v = light * applied[frame % 3] * (0.2 + 1.6 * (i % 640) / 639.0);
+			data[i] = (uint8_t)std::min(255.0, v);
+		}
+		u_autoexpgain_update(aeg, &xf);
+		float exposure = u_autoexpgain_get_exposure(aeg), gain = u_autoexpgain_get_gain(aeg);
+		if (frame >= 270 && (exposure != r.exposure || gain != r.gain)) r.changes++;
+		r.exposure = exposure;
+		r.gain = gain;
+		applied[(frame + 2) % 3] = exposure * gain;
+	}
+	r.mean = (float)(light * r.exposure * r.gain);
+	u_autoexpgain_destroy(&aeg);
+	return r;
+}
+} // namespace
+
+TEST_CASE("Dim tracking exposure trades gain for exposure time")
+{
+	const double lit = 57.0 / (4500.0 * 100), dim = 57.0 / (7000.0 * 255), dark = 57.0 / (13000.0 * 255);
+
+	aeg_result was = run_aeg(U_AEG_STRATEGY_TRACKING, lit), now = run_aeg(U_AEG_STRATEGY_DIM_TRACKING, lit);
+	// Enough light: nothing changes.
+	CHECK(now.exposure == was.exposure);
+	CHECK(now.gain == was.gain);
+
+	was = run_aeg(U_AEG_STRATEGY_TRACKING, dim);
+	now = run_aeg(U_AEG_STRATEGY_DIM_TRACKING, dim);
+	CHECK(was.gain == 255);
+	CHECK(now.gain < 160);
+	CHECK(now.exposure > 1.5f * was.exposure);
+	CHECK(now.mean > 45);
+	CHECK(now.changes == 0);
+
+	// The old limit leaves this image too dark; the new one reaches the target.
+	was = run_aeg(U_AEG_STRATEGY_TRACKING, dark);
+	now = run_aeg(U_AEG_STRATEGY_DIM_TRACKING, dark);
+	CHECK(was.mean < 45);
+	CHECK(now.mean > 45);
+	CHECK(now.changes == 0);
 }
