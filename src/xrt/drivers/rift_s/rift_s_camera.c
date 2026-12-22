@@ -50,8 +50,16 @@ DEBUG_GET_ONCE_BOOL_OPTION(rift_s_autoexposure, "RIFT_S_AUTOEXPOSURE", true)
 //! In dim rooms, expose SLAM frames for up to 14 ms before raising the gain. False stops at 9 ms, after full gain.
 DEBUG_GET_ONCE_BOOL_OPTION(rift_s_long_exposure, "RIFT_S_LONG_EXPOSURE", true)
 
+//! Give the front pair, both side cameras and the top camera their own exposure instead of the front left one's.
+DEBUG_GET_ONCE_BOOL_OPTION(rift_s_camera_exposure_each, "RIFT_S_CAMERA_EXPOSURE_EACH", false)
+
 // Save up to ten raw LED frames, one per second, to an existing directory.
 DEBUG_GET_ONCE_OPTION(rift_s_controller_dump_dir, "RIFT_S_CONTROLLER_DUMP_DIR", NULL)
+
+//! Exposure group of each camera, in CAM_IDX_TO_ID order. The front cameras share one, because SLAM
+//! matches points between them and passthrough shows them side by side.
+#define RIFT_S_EXPOSURE_GROUPS 4
+static const int EXPOSURE_GROUP[RIFT_S_CAMERA_COUNT] = {0, 0, 1, 2, 3};
 
 struct rift_s_camera
 {
@@ -83,12 +91,17 @@ struct rift_s_camera
 	rift_s_camera_report_t camera_report;
 
 	uint64_t exposure_retry_ns;
-	uint16_t last_slam_exposure, target_exposure;
-	uint8_t last_slam_gain, target_gain;
+	//! Exposure and gain by camera ID, as in the camera report and the frame metadata.
+	uint16_t last_slam_exposure[RIFT_S_CAMERA_COUNT], target_exposure[RIFT_S_CAMERA_COUNT];
+	uint8_t last_slam_gain[RIFT_S_CAMERA_COUNT], target_gain[RIFT_S_CAMERA_COUNT];
 
 	bool manual_control;                    //!< Whether to control exp/gain manually or with aeg
-	struct u_var_draggable_u16 exposure_ui; //! Widget to control `exposure` value
-	struct u_autoexpgain *aeg;
+	struct u_var_draggable_u16 exposure_ui; //! Widget to control `manual_exposure`
+	uint16_t manual_exposure;               //!< Used for all cameras under manual control
+	uint8_t manual_gain;
+	//! One per exposure group. Only the first exists unless the cameras are exposed separately.
+	struct u_autoexpgain *aeg[RIFT_S_EXPOSURE_GROUPS];
+	bool expose_each;
 };
 
 struct rift_s_camera_finder
@@ -100,7 +113,7 @@ struct rift_s_camera_finder
 };
 
 static void
-update_expgain(struct rift_s_camera *cam, struct xrt_frame *xf, int max_exposure);
+update_expgain(struct rift_s_camera *cam, struct xrt_frame *frames[RIFT_S_CAMERA_COUNT], int max_exposure);
 
 static void
 receive_cam_frame(struct xrt_frame_sink *sink, struct xrt_frame *xf);
@@ -200,11 +213,14 @@ rift_s_camera_create(struct xrt_prober *xp,
 	cam->camera_report.radio_sync_flag = 0x1;
 
 	/* Store the defaults from the init() call into our current settings */
-	cam->last_slam_exposure = cam->camera_report.slam_frame_exposures[0];
-	cam->last_slam_gain = cam->camera_report.slam_frame_gains[0];
-
-	cam->target_exposure = DEFAULT_EXPOSURE;
-	cam->target_gain = DEFAULT_GAIN;
+	for (int i = 0; i < RIFT_S_CAMERA_COUNT; i++) {
+		cam->last_slam_exposure[i] = cam->camera_report.slam_frame_exposures[i];
+		cam->last_slam_gain[i] = cam->camera_report.slam_frame_gains[i];
+		cam->target_exposure[i] = DEFAULT_EXPOSURE;
+		cam->target_gain[i] = DEFAULT_GAIN;
+	}
+	cam->manual_exposure = DEFAULT_EXPOSURE;
+	cam->manual_gain = DEFAULT_GAIN;
 
 	rift_s_camera_update(cam, hid);
 
@@ -214,7 +230,10 @@ rift_s_camera_create(struct xrt_prober *xp,
 	int frame_delay = 2; // Exposure updates take effect on the 2nd frame after sending
 	enum u_aeg_strategy strategy =
 	    debug_get_bool_option_rift_s_long_exposure() ? U_AEG_STRATEGY_DIM_TRACKING : U_AEG_STRATEGY_TRACKING;
-	cam->aeg = u_autoexpgain_create(strategy, enable_aeg, frame_delay);
+	cam->expose_each = debug_get_bool_option_rift_s_camera_exposure_each();
+	for (int i = 0; i < (cam->expose_each ? RIFT_S_EXPOSURE_GROUPS : 1); i++) {
+		cam->aeg[i] = u_autoexpgain_create(strategy, enable_aeg, frame_delay);
+	}
 
 	u_sink_debug_init(&cam->debug_sinks[0]);
 	u_sink_debug_init(&cam->debug_sinks[1]);
@@ -257,15 +276,20 @@ rift_s_camera_create(struct xrt_prober *xp,
 	u_var_add_root(cam, "Oculus Rift S Cameras", true);
 
 	u_var_add_bool(cam, &cam->manual_control, "Manual exposure and gain control");
-	cam->exposure_ui.val = &cam->target_exposure;
+	cam->exposure_ui.val = &cam->manual_exposure;
 	cam->exposure_ui.min = RIFT_S_MIN_EXPOSURE;
 	cam->exposure_ui.max = RIFT_S_MAX_EXPOSURE;
 	cam->exposure_ui.step = 25;
 
 	u_var_add_draggable_u16(cam, &cam->exposure_ui, "Exposure");
-	u_var_add_u8(cam, &cam->target_gain, "Gain");
+	u_var_add_u8(cam, &cam->manual_gain, "Gain");
 	u_var_add_gui_header(cam, NULL, "Auto exposure and gain control");
-	u_autoexpgain_add_vars(cam->aeg, cam, "");
+	static const char *const group_names[RIFT_S_EXPOSURE_GROUPS] = {"Front: ", "Left: ", "Right: ", "Top: "};
+	for (int i = 0; i < RIFT_S_EXPOSURE_GROUPS; i++) {
+		if (cam->aeg[i] != NULL) {
+			u_autoexpgain_add_vars(cam->aeg[i], cam, cam->expose_each ? (char *)group_names[i] : "");
+		}
+	}
 
 	u_var_add_gui_header(cam, NULL, "Camera Streams");
 	u_var_add_sink_debug(cam, &cam->debug_sinks[0], "Tracking Streams");
@@ -301,7 +325,9 @@ void
 rift_s_camera_destroy(struct rift_s_camera *cam)
 {
 	u_var_remove_root(cam);
-	u_autoexpgain_destroy(&cam->aeg);
+	for (int i = 0; i < RIFT_S_EXPOSURE_GROUPS; i++) {
+		u_autoexpgain_destroy(&cam->aeg[i]);
+	}
 	u_sink_debug_destroy(&cam->debug_sinks[0]);
 	u_sink_debug_destroy(&cam->debug_sinks[1]);
 	os_mutex_destroy(&cam->lock);
@@ -530,9 +556,8 @@ receive_cam_frame(struct xrt_frame_sink *sink, struct xrt_frame *xf)
 			goto out;
 		}
 
-		/* Update the exposure for all cameras based on the auto exposure for the left camera view */
-		//! @todo Update expgain independently for each camera like in WMR
-		update_expgain(cam, frames[0], rift_s_slam_max_exposure(xf->height, frames[0]->height));
+		/* The left camera view sets the exposure for all cameras unless each group has its own */
+		update_expgain(cam, frames, rift_s_slam_max_exposure(xf->height, frames[0]->height));
 
 		rift_s_tracker_push_slam_frames(cam->tracker, frame_ts_ns, frames);
 
@@ -568,28 +593,39 @@ out:
 }
 
 static void
-update_expgain(struct rift_s_camera *cam, struct xrt_frame *xf, int max_exposure)
+update_expgain(struct rift_s_camera *cam, struct xrt_frame *frames[RIFT_S_CAMERA_COUNT], int max_exposure)
 {
-	if (!cam->manual_control && xf != NULL) {
-		u_autoexpgain_update(cam->aeg, xf);
+	uint16_t exposure[RIFT_S_CAMERA_COUNT];
+	uint8_t gain[RIFT_S_CAMERA_COUNT];
 
-		uint16_t new_target_exposure;
-		uint8_t new_target_gain;
-
-		new_target_exposure =
-		    CLAMP(u_autoexpgain_get_exposure(cam->aeg), RIFT_S_MIN_EXPOSURE, MIN(max_exposure, RIFT_S_MAX_EXPOSURE));
-		new_target_gain = CLAMP(u_autoexpgain_get_gain(cam->aeg), RIFT_S_MIN_GAIN, RIFT_S_MAX_GAIN);
-
-		if (cam->target_exposure != new_target_exposure || cam->target_gain != new_target_gain) {
-			RIFT_S_DEBUG("AEG exposure now %u (cur %u) gain %u (cur %u)", new_target_exposure,
-			             cam->target_exposure, new_target_gain, cam->target_gain);
-
-			os_mutex_lock(&cam->lock);
-			cam->target_exposure = new_target_exposure;
-			cam->target_gain = new_target_gain;
-			os_mutex_unlock(&cam->lock);
+	for (int i = 0; i < RIFT_S_CAMERA_COUNT; i++) {
+		enum rift_s_camera_id cam_id = CAM_IDX_TO_ID[i];
+		int group = cam->expose_each ? EXPOSURE_GROUP[i] : 0;
+		if (cam->manual_control) {
+			exposure[cam_id] = cam->manual_exposure;
+			gain[cam_id] = cam->manual_gain;
+			continue;
 		}
+		// The first camera of a group measures for the whole group.
+		if (i == 0 || (cam->expose_each && group != EXPOSURE_GROUP[i - 1])) {
+			u_autoexpgain_update(cam->aeg[group], frames[i]);
+		}
+		exposure[cam_id] = CLAMP(u_autoexpgain_get_exposure(cam->aeg[group]), RIFT_S_MIN_EXPOSURE,
+		                         MIN(max_exposure, RIFT_S_MAX_EXPOSURE));
+		gain[cam_id] = CLAMP(u_autoexpgain_get_gain(cam->aeg[group]), RIFT_S_MIN_GAIN, RIFT_S_MAX_GAIN);
 	}
+
+	if (memcmp(cam->target_exposure, exposure, sizeof(exposure)) == 0 &&
+	    memcmp(cam->target_gain, gain, sizeof(gain)) == 0) {
+		return;
+	}
+	RIFT_S_DEBUG("AEG exposure now %u,%u,%u,%u,%u gain %u,%u,%u,%u,%u", exposure[0], exposure[1], exposure[2],
+	             exposure[3], exposure[4], gain[0], gain[1], gain[2], gain[3], gain[4]);
+
+	os_mutex_lock(&cam->lock);
+	memcpy(cam->target_exposure, exposure, sizeof(exposure));
+	memcpy(cam->target_gain, gain, sizeof(gain));
+	os_mutex_unlock(&cam->lock);
 }
 
 /* Called from the Rift S system device USB loop, so we can check
@@ -601,10 +637,13 @@ rift_s_camera_update(struct rift_s_camera *cam, struct os_hid_device *hid)
 	if (now < cam->exposure_retry_ns)
 		return;
 	os_mutex_lock(&cam->lock);
-	uint16_t exposure = cam->target_exposure;
-	uint8_t gain = cam->target_gain;
+	uint16_t exposure[RIFT_S_CAMERA_COUNT];
+	uint8_t gain[RIFT_S_CAMERA_COUNT];
+	memcpy(exposure, cam->target_exposure, sizeof(exposure));
+	memcpy(gain, cam->target_gain, sizeof(gain));
 	os_mutex_unlock(&cam->lock);
-	if (exposure == cam->last_slam_exposure && gain == cam->last_slam_gain)
+	if (memcmp(exposure, cam->last_slam_exposure, sizeof(exposure)) == 0 &&
+	    memcmp(gain, cam->last_slam_gain, sizeof(gain)) == 0)
 		return;
 
 	// Keep firmware-owned fields from the current report when changing exposure.
@@ -616,9 +655,9 @@ rift_s_camera_update(struct rift_s_camera *cam, struct os_hid_device *hid)
 		RIFT_S_WARN("Failed to read camera settings; exposure updates paused for 5 seconds");
 		return;
 	}
-	for (unsigned i = 0; i < 5; ++i) {
-		report.slam_frame_exposures[i] = exposure;
-		report.slam_frame_gains[i] = gain;
+	for (unsigned i = 0; i < RIFT_S_CAMERA_COUNT; ++i) {
+		report.slam_frame_exposures[i] = exposure[i];
+		report.slam_frame_gains[i] = gain[i];
 	}
 	if (rift_s_protocol_send_camera_report(hid, &report) < 0) {
 		cam->exposure_retry_ns = now + 5ULL * U_TIME_1S_IN_NS;
@@ -626,6 +665,6 @@ rift_s_camera_update(struct rift_s_camera *cam, struct os_hid_device *hid)
 		return;
 	}
 	cam->camera_report = report;
-	cam->last_slam_exposure = exposure;
-	cam->last_slam_gain = gain;
+	memcpy(cam->last_slam_exposure, exposure, sizeof(exposure));
+	memcpy(cam->last_slam_gain, gain, sizeof(gain));
 }
