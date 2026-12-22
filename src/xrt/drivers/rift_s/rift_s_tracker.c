@@ -189,7 +189,7 @@ rift_s_tracker_switch_method_cb(void *t_ptr)
 		os_mutex_lock(&t->mutex);
 		m_imu_3dof_reset(&t->fusion.i3dof);
 		t->fusion.i3dof.rot = t->pose.orientation;
-		rift_s_slam_guard_suspend(&t->slam_guard, &t->fusion.i3dof.rot);
+		rift_s_slam_guard_suspend(&t->slam_guard);
 		os_mutex_unlock(&t->mutex);
 	}
 }
@@ -872,7 +872,7 @@ pause_slam_locked(struct rift_s_tracker *t)
 		request_slam_restart_locked(t, t->standby ? "standby" : "camera_timeout", RIFT_S_SLAM_GUARD_OK);
 	}
 	// SLAM is realigned onto the held pose once it is consistent again.
-	rift_s_slam_guard_suspend(&t->slam_guard, &t->pose.orientation);
+	rift_s_slam_guard_suspend(&t->slam_guard);
 	t->world_confirmations = 0;
 	t->world_last_verify_ns = 0;
 	RIFT_S_INFO("Head tracking paused (%s); holding last pose", t->standby ? "standby" : "camera timeout");
@@ -1320,7 +1320,7 @@ rift_s_tracker_get_tracked_pose(struct rift_s_tracker *t,
 		    &t->feature_gate, features_known, features.total, steady,
 		    (int)debug_get_num_option_rift_s_slam_min_features(), (int64_t)features.timestamp);
 		if (feature_event == RIFT_S_SLAM_FEATURES_LOST) {
-			rift_s_slam_guard_suspend(g, &t->pose.orientation);
+			rift_s_slam_guard_suspend(g);
 		} else if (feature_event == RIFT_S_SLAM_FEATURES_RETURNED) {
 			request_slam_restart_locked(t, "features_returned", RIFT_S_SLAM_GUARD_OK);
 		}
@@ -1705,7 +1705,7 @@ world_read_command(struct rift_s_tracker *t)
 			t->slam_guard.world_valid = false;
 			t->slam_guard.boundary_confirmed = false;
 			t->slam_guard.world_transition = false;
-			rift_s_slam_guard_suspend(&t->slam_guard, &t->pose.orientation);
+			rift_s_slam_guard_suspend(&t->slam_guard);
 		}
 		t->world_setup = false;
 		t->world_alignment_changed = false;

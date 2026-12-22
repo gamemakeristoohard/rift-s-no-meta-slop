@@ -72,6 +72,7 @@ struct rift_s_slam_guard
 	struct xrt_pose align;
 
 	//! Yaw applied to the 3DoF orientation while falling back, so it continues the SLAM heading.
+	//! Measured at every trusted sample, from both orientations at that sample's own time.
 	struct xrt_quat fallback_yaw;
 
 	//! Stability run of raw SLAM samples while acquiring or diverged.
@@ -166,7 +167,7 @@ rift_s_slam_guard_fallback_pose(const struct rift_s_slam_guard *g,
  * the shown pose again once it is consistent.
  */
 void
-rift_s_slam_guard_suspend(struct rift_s_slam_guard *g, const struct xrt_quat *fusion_orientation);
+rift_s_slam_guard_suspend(struct rift_s_slam_guard *g);
 
 //! Revoke saved bounds only after three agreeing visual votes disagree with the current alignment.
 bool

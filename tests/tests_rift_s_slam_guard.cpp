@@ -294,7 +294,7 @@ TEST_CASE("Lost SLAM pose and user-chosen 3DoF hold without a divergence")
 
 	Sim u;
 	REQUIRE(u.settle(head) > 0);
-	rift_s_slam_guard_suspend(&u.g, &u.fusion);
+	rift_s_slam_guard_suspend(&u.g);
 	CHECK(u.g.state == RIFT_S_SLAM_GUARD_DIVERGED);
 	CHECK(u.g.divergences == 0);
 	CHECK_FALSE(rift_s_slam_guard_take_reset(&u.g, u.ts));
@@ -523,6 +523,55 @@ TEST_CASE("Head smoothing calms a still head without trailing a moving one")
 	}
 }
 
+TEST_CASE("Falling back during a head turn or after gyro drift keeps the heading")
+{
+	// SLAM samples arrive 45 ms after capture. The fallback is shown for the present.
+	Sim s;
+	const float rate = DEG_TO_RAD(200), drift = DEG_TO_RAD(0.5f);
+	const int64_t age = 45 * MS;
+	REQUIRE(s.settle(XRT_POSE_IDENTITY) > 0);
+	const int64_t start = s.ts;
+	auto head = [&](int64_t t) { return t < start ? 0 : rate * (t - start) / 1e9f; };
+	// The 3DoF heading drifts away from the true one all the time.
+	auto fusion = [&](int64_t t) { return yaw_quat(head(t) + drift * (t - start) / 1e9f); };
+	xrt_pose out;
+	int64_t now = start + age;
+	for (int i = 0; i < 20; i++) {
+		now += 33 * MS;
+		s.ts = now - age - FRAME;
+		s.fusion = fusion(now - age);
+		REQUIRE(s.step(true, {yaw_quat(head(now - age)), {0, 0, 0}}, &out));
+	}
+	const xrt_quat present = fusion(now);
+
+	SECTION("a late sample falls back without a hold")
+	{
+		rift_s_slam_guard_fallback_pose(&s.g, &present, &s.no_pose, &out);
+	}
+	SECTION("a hold")
+	{
+		rift_s_slam_guard_suspend(&s.g);
+		rift_s_slam_guard_fallback_pose(&s.g, &present, &s.no_pose, &out);
+	}
+	SECTION("a rejected jump")
+	{
+		s.fusion = fusion(now - age + FRAME);
+		CHECK_FALSE(s.step(true, {yaw_quat(head(now - age + FRAME)), {2, 0, 0}}, &out));
+		rift_s_slam_guard_fallback_pose(&s.g, &present, &s.no_pose, &out);
+	}
+	CHECK(fabsf(yaw_of(out.orientation) - head(now)) < DEG_TO_RAD(0.1f));
+}
+
+TEST_CASE("A room correction also corrects the fallback heading")
+{
+	Sim s;
+	REQUIRE(s.settle(XRT_POSE_IDENTITY) > 0);
+	xrt_pose room = {yaw_quat(1.0f), {1, 0, 0}}, out;
+	rift_s_slam_guard_set_world(&s.g, &room);
+	rift_s_slam_guard_fallback_pose(&s.g, &s.fusion, &s.no_pose, &out);
+	CHECK(yaw_of(out.orientation) == Catch::Approx(1.0f).margin(1e-4));
+}
+
 TEST_CASE("Source guard ignores duplicate and historical timestamps")
 {
 	Sim s;
@@ -592,7 +641,7 @@ TEST_CASE("Failed room localization keeps HMD tracking in an uncalibrated univer
 	// A backend reset loses the room binding, but cannot strand a stable replacement VIO.
 	s.g.reset_pending = true;
 	REQUIRE(rift_s_slam_guard_take_reset(&s.g, s.ts));
-	rift_s_slam_guard_suspend(&s.g, &s.fusion);
+	rift_s_slam_guard_suspend(&s.g);
 	raw = {yaw_quat(1.2f), {-0.3f, 0.1f, 0.2f}};
 	REQUIRE(s.settle(raw) > 0);
 	CHECK_FALSE(s.g.boundary_confirmed);
@@ -683,7 +732,7 @@ TEST_CASE("A fresh backend gets a full recovery interval without moving the worl
 	xrt_pose head = {yaw_quat(.4f), {.3f, .05f, -.2f}}, out;
 	REQUIRE(s.settle(head) > 0);
 	const xrt_pose held = s.g.good;
-	rift_s_slam_guard_suspend(&s.g, &s.fusion);
+	rift_s_slam_guard_suspend(&s.g);
 	for (int i = 0; i < 250; ++i)
 		CHECK_FALSE(s.step(false, xrt_pose{}, &out));
 	const int resets = s.resets;
@@ -707,7 +756,7 @@ TEST_CASE("Saved bounds are revoked on suspend or source tracking loss")
 	rift_s_slam_guard_set_world(&s.g, &saved);
 	REQUIRE(s.g.boundary_confirmed);
 	const xrt_pose held = s.g.good;
-	SECTION("Short off-head interval") { rift_s_slam_guard_suspend(&s.g, &s.fusion); }
+	SECTION("Short off-head interval") { rift_s_slam_guard_suspend(&s.g); }
 	SECTION("Missing source pose") { CHECK_FALSE(s.step(false, raw, &out)); }
 	CHECK_FALSE(s.g.boundary_confirmed);
 	CHECK_FALSE(s.g.world_transition);

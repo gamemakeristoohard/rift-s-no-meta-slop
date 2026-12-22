@@ -71,6 +71,14 @@ rift_s_slam_guard_set_world(struct rift_s_slam_guard *g, const struct xrt_pose *
 		g->transition_to = *world_from_slam;
 		g->transition_start_ns = g->good_ns;
 	} else {
+		if (g->state == RIFT_S_SLAM_GUARD_TRACKING) {
+			// A late sample right after this must fall back to the corrected heading, not the old one.
+			struct xrt_quat inverse, delta, yaw;
+			math_quat_invert(&g->good.orientation, &inverse);
+			math_quat_rotate(&corrected.orientation, &inverse, &delta);
+			rift_s_slam_guard_yaw_of(&delta, &yaw);
+			math_quat_rotate(&yaw, &g->fallback_yaw, &g->fallback_yaw);
+		}
 		g->good = corrected;
 		g->align = *world_from_slam;
 	}
@@ -130,6 +138,17 @@ rift_s_slam_guard_query(const struct rift_s_slam_guard *g, const struct xrt_pose
 		return false;
 	*out = aligned;
 	return true;
+}
+
+//! Remember the heading between SLAM and the 3DoF fusion, both taken at the trusted sample's time.
+static void
+update_fallback_yaw(struct rift_s_slam_guard *g, const struct xrt_quat *fusion_at_good)
+{
+	struct xrt_quat inv_fusion;
+	struct xrt_quat delta;
+	math_quat_invert(fusion_at_good, &inv_fusion);
+	math_quat_rotate(&g->good.orientation, &inv_fusion, &delta);
+	rift_s_slam_guard_yaw_of(&delta, &g->fallback_yaw);
 }
 
 static bool
@@ -218,7 +237,6 @@ rift_s_slam_guard_take_reset(struct rift_s_slam_guard *g, int64_t ts_ns)
 static void
 enter_diverged(struct rift_s_slam_guard *g,
                int64_t ts_ns,
-               const struct xrt_quat *fusion_orientation,
                bool diverged,
                float distance,
                float step)
@@ -230,12 +248,8 @@ enter_diverged(struct rift_s_slam_guard *g,
 	g->boundary_confirmed = false;
 	g->world_transition = false;
 
-	// Continue the 3DoF orientation in the heading SLAM last showed.
-	struct xrt_quat inv_fusion;
-	struct xrt_quat delta;
-	math_quat_invert(fusion_orientation, &inv_fusion);
-	math_quat_rotate(&g->good.orientation, &inv_fusion, &delta);
-	rift_s_slam_guard_yaw_of(&delta, &g->fallback_yaw);
+	// The 3DoF orientation continues in the heading of the last trusted sample. Comparing that sample
+	// with the orientation of now instead would turn a moving head back by the age of the sample.
 
 	if (diverged) {
 		g->divergences++;
@@ -248,12 +262,12 @@ enter_diverged(struct rift_s_slam_guard *g,
 }
 
 void
-rift_s_slam_guard_suspend(struct rift_s_slam_guard *g, const struct xrt_quat *fusion_orientation)
+rift_s_slam_guard_suspend(struct rift_s_slam_guard *g)
 {
 	g->boundary_confirmed = false;
 	g->world_transition = false;
 	if (g->state == RIFT_S_SLAM_GUARD_TRACKING) {
-		enter_diverged(g, 0, fusion_orientation, false, 0.0f, 0.0f);
+		enter_diverged(g, 0, false, 0.0f, 0.0f);
 	}
 }
 
@@ -351,7 +365,7 @@ rift_s_slam_guard_update(struct rift_s_slam_guard *g,
 	if (slam_valid && pose_is_finite(slam_pose) && !usable) {
 		*out_reason = RIFT_S_SLAM_GUARD_TILT;
 		if (g->state == RIFT_S_SLAM_GUARD_TRACKING)
-			enter_diverged(g, ts_ns, fusion_orientation, true, 0, 0);
+			enter_diverged(g, ts_ns, true, 0, 0);
 		g->stable_samples = 0;
 		rift_s_slam_guard_fallback_pose(g, fusion_orientation, no_pose_position, out_pose);
 		return false;
@@ -366,7 +380,7 @@ rift_s_slam_guard_update(struct rift_s_slam_guard *g,
 		if (!slam_valid || !pose_is_finite(slam_pose)) {
 			*out_reason = slam_valid ? RIFT_S_SLAM_GUARD_NOT_FINITE : RIFT_S_SLAM_GUARD_NO_POSE;
 			// A lost SLAM pose is not a divergence; a non-finite one is.
-			enter_diverged(g, ts_ns, fusion_orientation, slam_valid, NAN, NAN);
+			enter_diverged(g, ts_ns, slam_valid, NAN, NAN);
 			rift_s_slam_guard_fallback_pose(g, fusion_orientation, no_pose_position, out_pose);
 			return false;
 		}
@@ -397,13 +411,14 @@ rift_s_slam_guard_update(struct rift_s_slam_guard *g,
 		if (reason == RIFT_S_SLAM_GUARD_OK) {
 			g->good = aligned;
 			g->good_ns = ts_ns;
+			update_fallback_yaw(g, fusion_orientation);
 			*out_pose = aligned;
 			*out_reason = RIFT_S_SLAM_GUARD_OK;
 			return true;
 		}
 
 		*out_reason = reason;
-		enter_diverged(g, ts_ns, fusion_orientation, true, distance, step);
+		enter_diverged(g, ts_ns, true, distance, step);
 		rift_s_slam_guard_fallback_pose(g, fusion_orientation, no_pose_position, out_pose);
 		return false;
 	}
@@ -445,6 +460,7 @@ rift_s_slam_guard_update(struct rift_s_slam_guard *g,
 	g->stable_samples = 0;
 	apply_align(&g->align, slam_pose, &g->good);
 	g->good_ns = ts_ns;
+	update_fallback_yaw(g, fusion_orientation);
 	g->have_good = true;
 	*out_pose = g->good;
 	*out_reason = RIFT_S_SLAM_GUARD_OK;
