@@ -469,8 +469,44 @@ rift_s_slam_guard_reason_str(enum rift_s_slam_guard_reason reason)
 	return "unknown";
 }
 
+bool
+rift_s_slam_steadiness_update(struct rift_s_slam_steadiness *s,
+                              const struct xrt_vec3 *position,
+                              const struct xrt_vec3 *velocity,
+                              int64_t ts_ns)
+{
+	if (!s->have_last || ts_ns > s->last_ts_ns) {
+		int64_t gap_ns = ts_ns - s->last_ts_ns;
+		if (s->have_last && gap_ns <= RIFT_S_SLAM_STEADY_MAX_GAP_NS) {
+			float dt = (float)gap_ns / 1e9f;
+			// The mean of both velocities follows an accelerating head; only its jerk remains.
+			struct xrt_vec3 moved = m_vec3_mul_scalar(m_vec3_add(s->last_velocity, *velocity), 0.5f * dt);
+			struct xrt_vec3 step = m_vec3_sub(*position, s->last_position);
+			float error = m_vec3_len(m_vec3_sub(step, moved));
+			s->error_m *= expf(-dt / RIFT_S_SLAM_STEADY_DECAY_S);
+			// Not finite: SLAM broke down, which must not poison the sum for good.
+			s->error_m += isfinite(error) ? fmaxf(0.0f, error - RIFT_S_SLAM_STEADY_TOLERANCE_M)
+			                              : RIFT_S_SLAM_STEADY_LIMIT_M;
+			// A single huge step is forgotten as fast as a step of twice the limit.
+			s->error_m = fminf(s->error_m, 2 * RIFT_S_SLAM_STEADY_LIMIT_M);
+		} else {
+			s->error_m = 0;
+		}
+		s->have_last = true;
+		s->last_position = *position;
+		s->last_velocity = *velocity;
+		s->last_ts_ns = ts_ns;
+	}
+	return s->error_m < RIFT_S_SLAM_STEADY_LIMIT_M;
+}
+
 enum rift_s_slam_feature_event
-rift_s_slam_feature_gate_update(struct rift_s_slam_feature_gate *gate, bool known, int count, int64_t ts_ns)
+rift_s_slam_feature_gate_update(struct rift_s_slam_feature_gate *gate,
+                                bool known,
+                                int count,
+                                bool steady,
+                                int blind_count,
+                                int64_t ts_ns)
 {
 	if (!known || ts_ns <= gate->last_ts_ns) {
 		return RIFT_S_SLAM_FEATURES_NO_CHANGE;
@@ -478,21 +514,31 @@ rift_s_slam_feature_gate_update(struct rift_s_slam_feature_gate *gate, bool know
 	gate->last_ts_ns = ts_ns;
 	gate->last_count = count;
 
-	bool low = count < RIFT_S_SLAM_FEATURES_MIN;
+	int blind = blind_count + (gate->lost ? RIFT_S_SLAM_FEATURES_BLIND_HYSTERESIS : 0);
+	bool unsteady = count < RIFT_S_SLAM_FEATURES_MIN && !steady;
+	bool low = count < RIFT_S_SLAM_FEATURES_MIN && (count < blind || !steady);
+	gate->blind |= gate->lost && count < blind_count;
 	if (low != gate->lost) {
 		if (!gate->crossing) {
 			gate->crossing = true;
 			gate->crossing_since_ns = ts_ns;
 		}
-		if (ts_ns - gate->crossing_since_ns >= RIFT_S_SLAM_FEATURES_DWELL_NS) {
+		// Steadiness already spans many samples. Waiting longer would show the jump it found.
+		if ((low && unsteady) || ts_ns - gate->crossing_since_ns >= RIFT_S_SLAM_FEATURES_DWELL_NS) {
 			gate->lost = low;
 			gate->crossing = false;
-			if (low) return RIFT_S_SLAM_FEATURES_LOST;
+			if (low) {
+				gate->blind = count < blind_count;
+				return RIFT_S_SLAM_FEATURES_LOST;
+			}
 			// Startup poses can have no features until VIO initializes. Restarting on
 			// that first acquisition puts the replacement backend into the same loop.
 			bool reacquired = gate->have_features;
 			gate->have_features = true;
-			return reacquired ? RIFT_S_SLAM_FEATURES_RETURNED : RIFT_S_SLAM_FEATURES_NO_CHANGE;
+			if (!reacquired) return RIFT_S_SLAM_FEATURES_NO_CHANGE;
+			// The guard realigns a jumped session onto the held pose. Restarting one that never went
+			// blind would throw away a map that is hard to rebuild in a dim room.
+			return gate->blind ? RIFT_S_SLAM_FEATURES_RETURNED : RIFT_S_SLAM_FEATURES_STEADY;
 		}
 	} else {
 		gate->crossing = false;

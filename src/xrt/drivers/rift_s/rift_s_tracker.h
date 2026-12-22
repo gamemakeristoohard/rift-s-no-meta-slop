@@ -138,6 +138,8 @@ struct rift_s_tracker
 
 	//! Whether the SLAM cameras see enough features. Under @ref mutex.
 	struct rift_s_slam_feature_gate feature_gate;
+	//! Whether the latest SLAM samples move like a head; decides the gate at low counts. Under @ref mutex.
+	struct rift_s_slam_steadiness steadiness;
 	//! When the feature gate last reported a loss. Under @ref mutex.
 	timepoint_ns features_lost_ns;
 	//! Under @ref mutex.

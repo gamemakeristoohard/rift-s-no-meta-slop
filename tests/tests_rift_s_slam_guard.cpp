@@ -308,7 +308,7 @@ TEST_CASE("Feature gate: face-down or covered cameras hold, features back re-ini
 		rift_s_slam_feature_event last = RIFT_S_SLAM_FEATURES_NO_CHANGE;
 		for (int i = 0; i < frames; i++) {
 			ts += 33 * MS;
-			rift_s_slam_feature_event e = rift_s_slam_feature_gate_update(&gate, true, count, ts);
+			rift_s_slam_feature_event e = rift_s_slam_feature_gate_update(&gate, true, count, true, RIFT_S_SLAM_FEATURES_BLIND, ts);
 			if (e != RIFT_S_SLAM_FEATURES_NO_CHANGE) {
 				last = e;
 			}
@@ -324,9 +324,9 @@ TEST_CASE("Feature gate: face-down or covered cameras hold, features back re-ini
 	CHECK(feed(2, 30) == RIFT_S_SLAM_FEATURES_LOST);
 	CHECK(gate.lost);
 	// Unknown counts and repeated timestamps change nothing.
-	CHECK(rift_s_slam_feature_gate_update(&gate, false, 200, ts + 10 * MS * 1000) ==
+	CHECK(rift_s_slam_feature_gate_update(&gate, false, 200, true, RIFT_S_SLAM_FEATURES_BLIND, ts + 10 * MS * 1000) ==
 	      RIFT_S_SLAM_FEATURES_NO_CHANGE);
-	CHECK(rift_s_slam_feature_gate_update(&gate, true, 200, ts) == RIFT_S_SLAM_FEATURES_NO_CHANGE);
+	CHECK(rift_s_slam_feature_gate_update(&gate, true, 200, true, RIFT_S_SLAM_FEATURES_BLIND, ts) == RIFT_S_SLAM_FEATURES_NO_CHANGE);
 	// Picked up again.
 	CHECK(feed(120, 30) == RIFT_S_SLAM_FEATURES_RETURNED);
 	CHECK_FALSE(gate.lost);
@@ -340,7 +340,7 @@ TEST_CASE("Feature gate: initial features finish acquisition without restarting 
 		rift_s_slam_feature_event last = RIFT_S_SLAM_FEATURES_NO_CHANGE;
 		for (int i = 0; i < frames; ++i) {
 			ts += 33 * MS;
-			auto event = rift_s_slam_feature_gate_update(&gate, true, count, ts);
+			auto event = rift_s_slam_feature_gate_update(&gate, true, count, true, RIFT_S_SLAM_FEATURES_BLIND, ts);
 			if (event != RIFT_S_SLAM_FEATURES_NO_CHANGE) last = event;
 		}
 		return last;
@@ -354,6 +354,120 @@ TEST_CASE("Feature gate: initial features finish acquisition without restarting 
 	CHECK(feed(0, 30) == RIFT_S_SLAM_FEATURES_LOST);
 	CHECK(feed(80, 30) == RIFT_S_SLAM_FEATURES_RETURNED);
 	CHECK_FALSE(gate.lost);
+}
+
+TEST_CASE("Feature gate: a dim room keeps tracking while the pose is steady")
+{
+	rift_s_slam_feature_gate gate = {};
+	int64_t ts = 0;
+	auto feed = [&](int count, bool steady, int frames, int blind = RIFT_S_SLAM_FEATURES_BLIND) {
+		rift_s_slam_feature_event last = RIFT_S_SLAM_FEATURES_NO_CHANGE;
+		for (int i = 0; i < frames; i++) {
+			ts += 33 * MS;
+			auto event = rift_s_slam_feature_gate_update(&gate, true, count, steady, blind, ts);
+			if (event != RIFT_S_SLAM_FEATURES_NO_CHANGE) last = event;
+		}
+		return last;
+	};
+	CHECK(feed(40, true, 30) == RIFT_S_SLAM_FEATURES_NO_CHANGE);
+
+	SECTION("steady low counts are not a loss")
+	{
+		CHECK(feed(13, true, 900) == RIFT_S_SLAM_FEATURES_NO_CHANGE);
+		CHECK_FALSE(gate.lost);
+	}
+	SECTION("an unsteady low count holds at once and returns after a steady dwell")
+	{
+		CHECK(feed(13, true, 30) == RIFT_S_SLAM_FEATURES_NO_CHANGE);
+		CHECK(feed(13, false, 1) == RIFT_S_SLAM_FEATURES_LOST);
+		CHECK(feed(13, false, 60) == RIFT_S_SLAM_FEATURES_NO_CHANGE);
+		CHECK(gate.lost);
+		CHECK(feed(13, true, 10) == RIFT_S_SLAM_FEATURES_NO_CHANGE);
+		CHECK(feed(13, true, 10) == RIFT_S_SLAM_FEATURES_STEADY);
+		CHECK_FALSE(gate.lost);
+	}
+	SECTION("a loss that goes blind on the way still restarts")
+	{
+		CHECK(feed(13, false, 1) == RIFT_S_SLAM_FEATURES_LOST);
+		CHECK(feed(2, true, 5) == RIFT_S_SLAM_FEATURES_NO_CHANGE);
+		CHECK(feed(15, true, 30) == RIFT_S_SLAM_FEATURES_RETURNED);
+		// The next loss is judged on its own.
+		CHECK(feed(13, false, 1) == RIFT_S_SLAM_FEATURES_LOST);
+		CHECK(feed(13, true, 30) == RIFT_S_SLAM_FEATURES_STEADY);
+	}
+	SECTION("steadiness does not matter with enough features")
+	{
+		CHECK(feed(20, false, 60) == RIFT_S_SLAM_FEATURES_NO_CHANGE);
+	}
+	SECTION("a blind camera set holds and does not flap at the limit")
+	{
+		CHECK(feed(7, true, 30) == RIFT_S_SLAM_FEATURES_LOST);
+		CHECK(feed(11, true, 60) == RIFT_S_SLAM_FEATURES_NO_CHANGE);
+		CHECK(gate.lost);
+		CHECK(feed(12, true, 30) == RIFT_S_SLAM_FEATURES_RETURNED);
+	}
+	SECTION("a limit of 20 holds for any low count")
+	{
+		CHECK(feed(19, true, 30, 20) == RIFT_S_SLAM_FEATURES_LOST);
+		CHECK(feed(20, true, 30, 20) == RIFT_S_SLAM_FEATURES_RETURNED);
+	}
+}
+
+TEST_CASE("Steadiness separates SLAM jumps from head motion")
+{
+	rift_s_slam_steadiness s = {};
+	const double dt = 1.0 / 30;
+	int64_t ts = 0;
+	auto feed = [&](xrt_vec3 p, xrt_vec3 v) {
+		ts += (int64_t)(dt * 1e9);
+		return rift_s_slam_steadiness_update(&s, &p, &v, ts);
+	};
+
+	SECTION("fast head swings are steady")
+	{
+		// 15 cm at 1.5 Hz peaks at 1.4 m/s and 13 m/s^2, with 5 cm/s of velocity error.
+		const double w = 2 * M_PI * 1.5, a = 0.15;
+		for (int i = 0; i < 300; i++) {
+			double t = i * dt;
+			float err = i % 2 ? 0.05f : -0.05f;
+			CHECK(feed({(float)(a * sin(w * t)), 1.6f, 0}, {(float)(a * w * cos(w * t)) + err, 0, err}));
+		}
+	}
+	SECTION("sub-millimetre noise is steady")
+	{
+		for (int i = 0; i < 300; i++) CHECK(feed({i % 2 ? 0.0007f : -0.0007f, 1.6f, 0}, {0, 0, 0}));
+	}
+	SECTION("one jump is unsteady at the sample that jumps, then forgotten")
+	{
+		for (int i = 0; i < 10; i++) CHECK(feed({0, 1.6f, 0}, {0, 0, 0}));
+		CHECK_FALSE(feed({0.035f, 1.6f, 0}, {0, 0, 0}));
+		bool steady = false;
+		int samples = 0;
+		for (; !steady && samples < 90; samples++) steady = feed({0.035f, 1.6f, 0}, {0, 0, 0});
+		CHECK(steady);
+		CHECK(samples * dt < 1.0);
+	}
+	SECTION("a run of smaller hops is unsteady, a single one is not")
+	{
+		CHECK(feed({0, 1.6f, 0}, {0, 0, 0}));
+		CHECK(feed({0.012f, 1.6f, 0}, {0, 0, 0}));
+		CHECK(feed({0, 1.6f, 0}, {0, 0, 0}));
+		bool steady = true;
+		for (int i = 0; i < 4; i++) steady = feed({i % 2 ? 0 : 0.012f, 1.6f, 0}, {0, 0, 0});
+		CHECK_FALSE(steady);
+	}
+	SECTION("a gap, a repeated sample and a broken sample")
+	{
+		CHECK(feed({0, 1.6f, 0}, {0, 0, 0}));
+		ts += 500 * MS;
+		CHECK(feed({1, 1.6f, 0}, {0, 0, 0}));
+		xrt_vec3 far_away = {9, 9, 9}, zero = {0, 0, 0};
+		CHECK(rift_s_slam_steadiness_update(&s, &far_away, &zero, ts));
+		CHECK_FALSE(feed({NAN, 1.6f, 0}, {0, 0, 0}));
+		bool steady = false;
+		for (int i = 0; i < 60; i++) steady = feed({1, 1.6f, 0}, {0, 0, 0});
+		CHECK(steady);
+	}
 }
 
 TEST_CASE("Source guard ignores duplicate and historical timestamps")

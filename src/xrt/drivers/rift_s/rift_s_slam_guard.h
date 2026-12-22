@@ -197,8 +197,13 @@ rift_s_slam_guard_yaw_of(const struct xrt_quat *q, struct xrt_quat *out_yaw);
 const char *
 rift_s_slam_guard_reason_str(enum rift_s_slam_guard_reason reason);
 
-//! Fewer features than this over all SLAM cameras means the cameras see nothing usable.
+//! With this many features over all SLAM cameras the head pose is trusted without a steadiness check.
 #define RIFT_S_SLAM_FEATURES_MIN 20
+//! Default for the count below which the cameras see nothing usable, however steady the pose looks.
+//! Between the two limits, as in a dim room, only an unsteady pose is held.
+#define RIFT_S_SLAM_FEATURES_BLIND 8
+//! A held pose needs this many more than the blind limit to return, so the count cannot flap across it.
+#define RIFT_S_SLAM_FEATURES_BLIND_HYSTERESIS 4
 //! How long the count must stay on one side of the limit before the state changes.
 #define RIFT_S_SLAM_FEATURES_DWELL_NS (500LL * 1000LL * 1000LL)
 
@@ -208,11 +213,43 @@ struct rift_s_slam_feature_gate
 	//! Initial feature acquisition must not restart the backend that just initialized.
 	bool have_features;
 	bool lost;
+	//! The current loss saw too few features for SLAM to keep its map, not just an unsteady pose.
+	bool blind;
 	bool crossing;
 	int64_t crossing_since_ns;
 	int64_t last_ts_ns;
 	int last_count;
 };
+
+//! Position error between two SLAM samples that velocity error and head jerk can explain.
+#define RIFT_S_SLAM_STEADY_TOLERANCE_M 0.005f
+//! Accumulated error beyond that tolerance at which the pose counts as unsteady.
+#define RIFT_S_SLAM_STEADY_LIMIT_M 0.020f
+//! Time constant with which the accumulated error is forgotten.
+#define RIFT_S_SLAM_STEADY_DECAY_S 0.5f
+//! Samples farther apart than this are not compared.
+#define RIFT_S_SLAM_STEADY_MAX_GAP_NS (150LL * 1000LL * 1000LL)
+
+//! Compares the position steps of consecutive SLAM samples with the velocities SLAM reports for them.
+struct rift_s_slam_steadiness
+{
+	bool have_last;
+	struct xrt_vec3 last_position;
+	struct xrt_vec3 last_velocity;
+	int64_t last_ts_ns;
+	//! Decaying sum of the unexplained position steps, m.
+	float error_m;
+};
+
+/*!
+ * Feed a SLAM source sample in the backend's own frame and get whether its recent samples are steady.
+ * Samples not newer than the last one change nothing.
+ */
+bool
+rift_s_slam_steadiness_update(struct rift_s_slam_steadiness *s,
+                              const struct xrt_vec3 *position,
+                              const struct xrt_vec3 *velocity,
+                              int64_t ts_ns);
 
 enum rift_s_slam_feature_event
 {
@@ -221,14 +258,25 @@ enum rift_s_slam_feature_event
 	RIFT_S_SLAM_FEATURES_LOST,
 	//! Previously acquired features back: re-initialise SLAM and realign.
 	RIFT_S_SLAM_FEATURES_RETURNED,
+	//! The pose is steady again after a loss that never went blind: realign the running SLAM session.
+	RIFT_S_SLAM_FEATURES_STEADY,
 };
 
 /*!
  * Feed the latest feature count. @p known false (no count yet) changes nothing. Samples with a
  * timestamp not newer than the last one are ignored.
+ *
+ * @param steady      Whether the SLAM pose is steady, which decides between @p blind_count and
+ *                    RIFT_S_SLAM_FEATURES_MIN features. An unsteady pose there is lost without the dwell.
+ * @param blind_count Fewer features than this are lost however steady the pose is.
  */
 enum rift_s_slam_feature_event
-rift_s_slam_feature_gate_update(struct rift_s_slam_feature_gate *gate, bool known, int count, int64_t ts_ns);
+rift_s_slam_feature_gate_update(struct rift_s_slam_feature_gate *gate,
+                                bool known,
+                                int count,
+                                bool steady,
+                                int blind_count,
+                                int64_t ts_ns);
 
 #ifdef __cplusplus
 }

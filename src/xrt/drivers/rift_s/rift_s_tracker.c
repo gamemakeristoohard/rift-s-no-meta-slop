@@ -150,6 +150,9 @@ static const bool hand_supported = false;
 //! Specifies whether the user wants to use a SLAM tracker.
 DEBUG_GET_ONCE_BOOL_OPTION(rift_s_slam, "RIFT_S_SLAM", true)
 
+//! Fewer SLAM features than this hold the head position even while SLAM is steady. 20 holds it for any low count.
+DEBUG_GET_ONCE_NUM_OPTION(rift_s_slam_min_features, "RIFT_S_SLAM_MIN_FEATURES", RIFT_S_SLAM_FEATURES_BLIND)
+
 //! Specifies whether the user wants to use the hand tracker.
 DEBUG_GET_ONCE_BOOL_OPTION(rift_s_handtracking, "RIFT_S_HANDTRACKING", true)
 
@@ -754,6 +757,7 @@ rift_s_tracker_device_lost(struct rift_s_tracker *t)
 		os_mutex_lock(&t->mutex);
 		t->slam_restart_pending = false;
 		t->feature_gate = (struct rift_s_slam_feature_gate){0};
+		t->steadiness = (struct rift_s_slam_steadiness){0};
 		rift_s_slam_guard_backend_started(&t->slam_guard, os_monotonic_get_ns());
 		os_mutex_unlock(&t->mutex);
 		RIFT_S_INFO("SLAM session recreated after USB loss");
@@ -1088,6 +1092,7 @@ rift_s_tracker_push_slam_frames(struct rift_s_tracker *t,
 		if (ret == 0)
 			rift_s_slam_guard_backend_started(&t->slam_guard, os_monotonic_get_ns());
 		t->feature_gate = (struct rift_s_slam_feature_gate){0};
+		t->steadiness = (struct rift_s_slam_steadiness){0};
 		os_mutex_unlock(&t->mutex);
 		if (ret == 0) {
 			// Standby and camera timeouts restart on every resume; the rest mean tracking failed.
@@ -1303,9 +1308,14 @@ rift_s_tracker_get_tracked_pose(struct rift_s_tracker *t,
 
 	enum rift_s_slam_feature_event feature_event = RIFT_S_SLAM_FEATURES_NO_CHANGE;
 	bool features_acquired = t->feature_gate.have_features;
+	bool steady = true;
 	if (query_slam && !paused) {
-		feature_event = rift_s_slam_feature_gate_update(&t->feature_gate, features_known, features.total,
-		                                                (int64_t)features.timestamp);
+		steady = !slam_valid ||
+		         rift_s_slam_steadiness_update(&t->steadiness, &slam_relation.pose.position,
+		                                       &slam_relation.linear_velocity, sample_ts);
+		feature_event = rift_s_slam_feature_gate_update(
+		    &t->feature_gate, features_known, features.total, steady,
+		    (int)debug_get_num_option_rift_s_slam_min_features(), (int64_t)features.timestamp);
 		if (feature_event == RIFT_S_SLAM_FEATURES_LOST) {
 			rift_s_slam_guard_suspend(g, &t->pose.orientation);
 		} else if (feature_event == RIFT_S_SLAM_FEATURES_RETURNED) {
@@ -1410,9 +1420,9 @@ rift_s_tracker_get_tracked_pose(struct rift_s_tracker *t,
 			t->features_lost_ns = now_ns;
 			t->health.feature_losses++;
 			// Feature loss after tracking worked: covered, dark, blank view, fast motion or a stalled backend.
-			RIFT_S_WARN("SLAM cameras see %d features (< %d) per_camera=%s head_speed_dps=%.0f sample_age_ms=%.1f "
-			            "slam_hz_window=%.1f; holding head pose",
-			            features.total, RIFT_S_SLAM_FEATURES_MIN, per_camera, head_speed_dps,
+			RIFT_S_WARN("SLAM cameras see %d features (< %d) steady=%d per_camera=%s head_speed_dps=%.0f "
+			            "sample_age_ms=%.1f slam_hz_window=%.1f; holding head pose",
+			            features.total, RIFT_S_SLAM_FEATURES_MIN, steady, per_camera, head_speed_dps,
 			            sample_ts ? (now_ns - sample_ts) / 1e6 : -1.0,
 			            t->health.start_ns ? t->health.poses / ((now_ns - t->health.start_ns) / 1e9) : -1.0);
 		} else if (feature_event == RIFT_S_SLAM_FEATURES_LOST) {
