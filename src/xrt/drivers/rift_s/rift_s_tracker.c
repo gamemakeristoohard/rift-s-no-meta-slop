@@ -108,8 +108,9 @@ slam_health_log_locked(struct rift_s_tracker *t, timepoint_ns now_ns)
 void
 rift_s_slam_health_track_snap(struct rift_s_slam_health *h, const struct xrt_space_relation *rel, timepoint_ns at_ns)
 {
+	// A held position counts too: the view can jump when a hold starts or ends.
 	const enum xrt_space_relation_flags tracked =
-	    XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT;
+	    XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT;
 	if ((rel->relation_flags & tracked) != tracked) {
 		h->last_pose_ns = 0;
 		return;
@@ -155,6 +156,9 @@ DEBUG_GET_ONCE_NUM_OPTION(rift_s_slam_min_features, "RIFT_S_SLAM_MIN_FEATURES", 
 
 //! Smooth the position of a head standing still with this cutoff in Hz. 0 is off; lower is smoother.
 DEBUG_GET_ONCE_FLOAT_OPTION(rift_s_head_smoothing_hz, "RIFT_S_HEAD_SMOOTHING_HZ", 0.0f)
+
+//! Fade between the SLAM pose and the held head pose instead of switching in one frame.
+DEBUG_GET_ONCE_BOOL_OPTION(rift_s_hold_blend, "RIFT_S_HOLD_BLEND", true)
 
 //! Specifies whether the user wants to use the hand tracker.
 DEBUG_GET_ONCE_BOOL_OPTION(rift_s_handtracking, "RIFT_S_HANDTRACKING", true)
@@ -1401,16 +1405,25 @@ rift_s_tracker_get_tracked_pose(struct rift_s_tracker *t,
 			    (enum xrt_space_relation_flags)(held_flags | XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
 			                                    XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT);
 		}
-		if (pose == RIFT_S_TRACKER_POSE_DEVICE) {
-			imu_relation.pose.position = rift_s_head_smoother_update(
-			    &t->smoother, debug_get_float_option_rift_s_head_smoothing_hz(),
-			    (imu_relation.relation_flags & XRT_SPACE_RELATION_POSITION_TRACKED_BIT) != 0,
-			    &imu_relation.pose.position, &imu_relation.linear_velocity, (int64_t)at_timestamp_ns);
-		}
-		if (pose == RIFT_S_TRACKER_POSE_DEVICE || !t->have_published_imu_pose) {
-			t->published_imu_pose = imu_relation.pose;
-			t->have_published_imu_pose = true;
-		}
+	}
+
+	if (!hold && pose == RIFT_S_TRACKER_POSE_DEVICE) {
+		imu_relation.pose.position = rift_s_head_smoother_update(
+		    &t->smoother, debug_get_float_option_rift_s_head_smoothing_hz(),
+		    (imu_relation.relation_flags & XRT_SPACE_RELATION_POSITION_TRACKED_BIT) != 0,
+		    &imu_relation.pose.position, &imu_relation.linear_velocity, (int64_t)at_timestamp_ns);
+	}
+	if (t->standby || !query_slam) {
+		// Off-head, or 3DoF by choice: nothing to continue.
+		t->blend = (struct rift_s_pose_blend){0};
+	} else if (debug_get_bool_option_rift_s_hold_blend()) {
+		rift_s_pose_blend_update(&t->blend, pose == RIFT_S_TRACKER_POSE_DEVICE, &imu_relation,
+		                         (int64_t)at_timestamp_ns);
+	}
+	// A hold continues from the position that was displayed, so it includes both of the above.
+	if (!hold && (pose == RIFT_S_TRACKER_POSE_DEVICE || !t->have_published_imu_pose)) {
+		t->published_imu_pose = imu_relation.pose;
+		t->have_published_imu_pose = true;
 	}
 
 	if (at_timestamp_ns < (uint64_t)t->slam_min_sample_ns)

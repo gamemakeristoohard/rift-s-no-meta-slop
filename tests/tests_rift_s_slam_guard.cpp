@@ -572,6 +572,87 @@ TEST_CASE("A room correction also corrects the fallback heading")
 	CHECK(yaw_of(out.orientation) == Catch::Approx(1.0f).margin(1e-4));
 }
 
+TEST_CASE("Holds fade in and out instead of tilting the view in one frame")
+{
+	rift_s_pose_blend b = {};
+	const int64_t query = 4 * MS;
+	const auto held_flags = (xrt_space_relation_flags)(
+	    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
+	    XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT);
+	const auto tracked_flags = (xrt_space_relation_flags)(held_flags | XRT_SPACE_RELATION_POSITION_TRACKED_BIT);
+	const xrt_vec3 right = {1, 0, 0};
+	// The IMU alone sees gravity 1.5 degrees away from where SLAM has it.
+	xrt_quat tilt;
+	math_quat_from_angle_vector(DEG_TO_RAD(1.5f), &right, &tilt);
+	int64_t ts = 1000 * MS;
+	xrt_space_relation shown = XRT_SPACE_RELATION_ZERO;
+	xrt_vec3 published = {0, 1.6f, 0};
+	float worst_deg = 0, worst_m = 0;
+	bool compare = false;
+
+	// As the tracker does it: a hold repeats the displayed position, SLAM brings its own.
+	auto feed = [&](bool tracked, float slam_x, int queries) {
+		for (int i = 0; i < queries; i++) {
+			ts += query;
+			xrt_space_relation rel = XRT_SPACE_RELATION_ZERO;
+			rel.relation_flags = tracked ? tracked_flags : held_flags;
+			if (tracked) rel.pose.position = {slam_x, 1.6f, 0};
+			else rel.pose = {tilt, published};
+			rift_s_pose_blend_update(&b, true, &rel, ts);
+			published = rel.pose.position;
+			xrt_quat inverse, step;
+			math_quat_invert(&shown.pose.orientation, &inverse);
+			math_quat_rotate(&rel.pose.orientation, &inverse, &step);
+			if (compare) {
+				worst_deg = fmaxf(worst_deg, RAD_TO_DEG(2 * asinf(fminf(1, fabsf(step.x)))));
+				worst_m = fmaxf(worst_m, dist(rel.pose.position, shown.pose.position));
+			}
+			compare = true;
+			shown = rel;
+		}
+	};
+	feed(true, 0, 100);
+	feed(false, 0, 2000);
+	// Fully on the IMU's gravity, and the held position did not creep.
+	CHECK(shown.pose.orientation.x == Catch::Approx(tilt.x).margin(1e-5));
+	CHECK(shown.pose.position.x == 0);
+	// SLAM comes back 2 cm away.
+	feed(true, 0.02f, 2000);
+	CHECK(shown.pose.orientation.x == Catch::Approx(0).margin(1e-5));
+	CHECK(shown.pose.position.x == Catch::Approx(0.02f).margin(1e-5));
+	// Another hold in the middle of a fade.
+	feed(false, 0, 10);
+	feed(true, 0.05f, 10);
+	feed(false, 0, 300);
+	CHECK(worst_deg < 0.05f);
+	CHECK(worst_m < 0.001f);
+
+	SECTION("a capture before the change is left alone, one after it gets the same fade")
+	{
+		feed(true, 0.02f, 300);
+		feed(false, 0, 10);
+		xrt_space_relation rel = XRT_SPACE_RELATION_ZERO, other;
+		rel.relation_flags = held_flags;
+		rel.pose = {tilt, published};
+		other = rel;
+		rift_s_pose_blend_update(&b, false, &other, ts - 45 * MS);
+		CHECK(other.pose.orientation.x == tilt.x);
+		rift_s_pose_blend_update(&b, false, &rel, ts);
+		CHECK(rel.pose.orientation.x == Catch::Approx(shown.pose.orientation.x).margin(1e-6));
+	}
+	SECTION("real corrections and gaps are not faded")
+	{
+		feed(false, 0, 1);
+		compare = false;
+		feed(true, 1.0f, 1);
+		CHECK(shown.pose.position.x == 1.0f);
+		feed(true, 0.02f, 300);
+		ts += 500 * MS;
+		feed(false, 0, 1);
+		CHECK(shown.pose.orientation.x == tilt.x);
+	}
+}
+
 TEST_CASE("Source guard ignores duplicate and historical timestamps")
 {
 	Sim s;

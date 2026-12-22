@@ -142,6 +142,8 @@ struct rift_s_tracker
 	struct rift_s_slam_steadiness steadiness;
 	//! Optional smoothing of the displayed head position. Under @ref mutex.
 	struct rift_s_head_smoother smoother;
+	//! Fades the displayed pose into and out of holds. Under @ref mutex.
+	struct rift_s_pose_blend blend;
 	//! When the feature gate last reported a loss. Under @ref mutex.
 	timepoint_ns features_lost_ns;
 	//! Under @ref mutex.

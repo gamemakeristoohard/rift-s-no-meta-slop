@@ -309,6 +309,39 @@ rift_s_head_smoother_update(struct rift_s_head_smoother *s,
                             const struct xrt_vec3 *velocity,
                             int64_t ts_ns);
 
+//! Time constant with which the difference at a hold's start or end fades out.
+#define RIFT_S_POSE_BLEND_TIME_S 0.25f
+//! Larger differences are real corrections. Fading those would make the world swim.
+#define RIFT_S_POSE_BLEND_MAX_M 0.10f
+#define RIFT_S_POSE_BLEND_MAX_DEG 15.0f
+//! Display queries farther apart than this are not continued.
+#define RIFT_S_POSE_BLEND_MAX_GAP_NS (100LL * 1000LL * 1000LL)
+
+//! Fades between the SLAM pose and the held pose, whose tilt comes from the IMU alone.
+struct rift_s_pose_blend
+{
+	//! Last displayed pose and whether SLAM tracked its position.
+	bool have_last;
+	bool last_tracked;
+	struct xrt_space_relation last;
+	int64_t last_ns;
+
+	//! Difference to the displayed pose when the source changed.
+	bool active;
+	struct xrt_quat rotation;
+	struct xrt_vec3 position;
+	int64_t start_ns;
+};
+
+/*!
+ * Continue the displayed pose when its source changes, and fade the difference out.
+ *
+ * @param display Whether this is a display query. Others, such as for controller captures, only get
+ *                the fading difference applied for their own time.
+ */
+void
+rift_s_pose_blend_update(struct rift_s_pose_blend *b, bool display, struct xrt_space_relation *rel, int64_t ts_ns);
+
 #ifdef __cplusplus
 }
 #endif

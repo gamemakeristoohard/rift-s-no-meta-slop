@@ -12,6 +12,7 @@
 #include "rift_s_slam_guard.h"
 
 #include "math/m_api.h"
+#include "math/m_predict.h"
 #include "math/m_vec3.h"
 
 #include <math.h>
@@ -598,4 +599,44 @@ rift_s_head_smoother_update(struct rift_s_head_smoother *s,
 		s->ts_ns = ts_ns;
 	}
 	return out;
+}
+
+void
+rift_s_pose_blend_update(struct rift_s_pose_blend *b, bool display, struct xrt_space_relation *rel, int64_t ts_ns)
+{
+	const bool tracked = (rel->relation_flags & XRT_SPACE_RELATION_POSITION_TRACKED_BIT) != 0;
+	if (display && b->have_last && ts_ns >= b->last_ns && tracked != b->last_tracked) {
+		b->active = false;
+		if (ts_ns - b->last_ns <= RIFT_S_POSE_BLEND_MAX_GAP_NS) {
+			struct xrt_space_relation expected;
+			m_predict_relation(&b->last, (double)(ts_ns - b->last_ns) / 1e9, &expected);
+			struct xrt_quat inverse;
+			math_quat_invert(&rel->pose.orientation, &inverse);
+			math_quat_rotate(&expected.pose.orientation, &inverse, &b->rotation);
+			math_quat_normalize(&b->rotation);
+			// A held position is the displayed one already. Adding to it would feed back into the hold.
+			struct xrt_vec3 zero = XRT_VEC3_ZERO;
+			b->position = tracked ? m_vec3_sub(expected.pose.position, rel->pose.position) : zero;
+			b->start_ns = ts_ns;
+			float angle = 2 * acosf(fminf(1.0f, fabsf(b->rotation.w)));
+			b->active = isfinite(b->rotation.w) && angle <= (float)DEG_TO_RAD(RIFT_S_POSE_BLEND_MAX_DEG) &&
+			            m_vec3_len(b->position) <= RIFT_S_POSE_BLEND_MAX_M;
+		}
+	}
+	if (b->active && ts_ns >= b->start_ns) {
+		float left = expf(-(float)(ts_ns - b->start_ns) / 1e9f / RIFT_S_POSE_BLEND_TIME_S);
+		struct xrt_quat rotation;
+		math_quat_slerp(&identity_quat, &b->rotation, left, &rotation);
+		math_quat_rotate(&rotation, &rel->pose.orientation, &rel->pose.orientation);
+		rel->pose.position = m_vec3_add(rel->pose.position, m_vec3_mul_scalar(b->position, left));
+		if (display && left < 0.001f) {
+			b->active = false;
+		}
+	}
+	if (display && (!b->have_last || ts_ns >= b->last_ns)) {
+		b->have_last = true;
+		b->last_tracked = tracked;
+		b->last = *rel;
+		b->last_ns = ts_ns;
+	}
 }
