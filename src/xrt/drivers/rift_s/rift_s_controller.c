@@ -814,6 +814,69 @@ bounded_imu_vector(const struct xrt_vec3 *v, double max_length)
 	       (double)v->x * v->x + (double)v->y * v->y + (double)v->z * v->z <= max_length * max_length;
 }
 
+/* The startup average spans 250 ms. When the hand is already swinging it can be off by more than
+ * 90 degrees, and with gravity levelling off only optical fits could correct it - but those are
+ * searched with this same tilt as a prior, so the hand never recovers. Over seconds the mean
+ * specific force of a hand is gravity whatever it does: average it in the gyro-integrated world
+ * frame and level to it. An accelerometer offset (up to ~12 degrees) and motion leave a residue,
+ * so a current optical tilt wins unless the two disagree by more than that. Caller holds the mutex. */
+#define RIFT_S_LONG_GRAVITY_MAX_S 3.0f
+#define RIFT_S_LONG_GRAVITY_MIN_S 0.5f
+#define RIFT_S_LONG_GRAVITY_INTERVAL_NS (100 * U_TIME_1MS_IN_NS)
+#define RIFT_S_LONG_GRAVITY_CONFLICT_DEG 25.0f
+static void
+level_to_long_gravity(struct rift_s_controller *ctrl, timepoint_ns timestamp_ns, const struct xrt_vec3 *accel, float dt)
+{
+	if (!ctrl->gravity_initialized || !ctrl->accel_offset || !(dt > 0 && dt < 0.05f)) {
+		ctrl->long_gravity_s = 0;
+		return;
+	}
+	struct xrt_vec3 world;
+	math_quat_rotate_vec3(&ctrl->fusion.rot, accel, &world);
+	if (ctrl->long_gravity_s <= 0) {
+		ctrl->long_gravity = world;
+		ctrl->long_gravity_level_ns = timestamp_ns;
+	}
+	ctrl->long_gravity_s = fminf(ctrl->long_gravity_s + dt, RIFT_S_LONG_GRAVITY_MAX_S);
+	float gain = fminf(dt / ctrl->long_gravity_s, 1.0f);
+	ctrl->long_gravity = m_vec3_add(ctrl->long_gravity, m_vec3_mul_scalar(m_vec3_sub(world, ctrl->long_gravity), gain));
+	float length = m_vec3_len(ctrl->long_gravity);
+	if (ctrl->long_gravity_s < RIFT_S_LONG_GRAVITY_MIN_S || length < 6.0f || length > 14.0f ||
+	    timestamp_ns - ctrl->long_gravity_level_ns < RIFT_S_LONG_GRAVITY_INTERVAL_NS) {
+		return;
+	}
+	ctrl->long_gravity_level_ns = timestamp_ns;
+	struct xrt_vec3 mean = m_vec3_mul_scalar(ctrl->long_gravity, 1.0f / length);
+	float angle_deg = RAD_TO_DEG(acosf(fmaxf(-1.0f, fminf(1.0f, mean.y))));
+	bool conflict = angle_deg > RIFT_S_LONG_GRAVITY_CONFLICT_DEG;
+	bool optical_current = ctrl->last_optical_tilt_ns != 0 &&
+	                       ctrl->last_imu_capture_ns - ctrl->last_optical_tilt_ns < U_TIME_1S_IN_NS;
+	if (!conflict && (optical_current || ctrl->optical_tilt_updates >= RIFT_S_OPTICAL_TILT_SETTLED_UPDATES)) {
+		return;
+	}
+	const struct xrt_vec3 up = {0, 1, 0};
+	struct xrt_quat full, correction;
+	const struct xrt_quat identity = XRT_QUAT_IDENTITY;
+	math_quat_from_vec_a_to_vec_b(&mean, &up, &full);
+	math_quat_slerp(&identity, &full, conflict ? 1.0f : 0.1f, &correction);
+	math_quat_rotate(&correction, &ctrl->fusion.rot, &ctrl->fusion.rot);
+	math_quat_normalize(&ctrl->fusion.rot);
+	for (unsigned i = 0; i < ctrl->attitude_history_count; i++) {
+		struct rift_s_attitude_sample *sample = attitude_sample(ctrl, i);
+		math_quat_rotate(&correction, &sample->orientation, &sample->orientation);
+		math_quat_normalize(&sample->orientation);
+	}
+	math_quat_rotate_vec3(&correction, &ctrl->long_gravity, &ctrl->long_gravity);
+	if (conflict) {
+		// Everything matched against the wrong tilt is void: heading, optical tilt and position.
+		RIFT_S_INFO("Controller tilt hand=%s conflict_deg=%.1f releveled=1", hand_alias(ctrl), angle_deg);
+		ctrl->optical_heading_valid = false;
+		ctrl->optical_tilt_updates = 0;
+		ctrl->last_optical_tilt_ns = 0;
+		suspend_position_tracking(ctrl);
+	}
+}
+
 void
 rift_s_controller_update_fusion(struct rift_s_controller *ctrl, timepoint_ns timestamp_ns)
 {
@@ -954,6 +1017,9 @@ rift_s_controller_update_fusion(struct rift_s_controller *ctrl, timepoint_ns tim
 	struct xrt_vec3 accel =
 	    bias != NULL ? m_vec3_sub(ctrl->accel, *bias)
 	                 : m_vec3_mul_scalar(ctrl->accel, ctrl->gravity_initialized ? ctrl->gravity_accel_scale : 1.0f);
+	float dt = ctrl->fusion.last.timestamp_ns != 0
+	               ? (float)((double)(timestamp_ns - (timepoint_ns)ctrl->fusion.last.timestamp_ns) / U_TIME_1S_IN_NS)
+	               : 0.0f;
 	struct xrt_quat previous = ctrl->fusion.rot;
 	m_imu_3dof_update(&ctrl->fusion, timestamp_ns, &accel, &ctrl->gyro);
 	if (!valid_quat(&ctrl->fusion.rot)) {
@@ -961,6 +1027,7 @@ rift_s_controller_update_fusion(struct rift_s_controller *ctrl, timepoint_ns tim
 		reset_fusion_interval(ctrl, &previous);
 		return;
 	}
+	level_to_long_gravity(ctrl, timestamp_ns, &accel, dt);
 	ctrl->pose.orientation = ctrl->fusion.rot;
 
 	// Specific force in the world frame minus gravity drives the position filter.

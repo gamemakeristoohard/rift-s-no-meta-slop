@@ -402,6 +402,10 @@ rift_s_fill_constellation_calibration(struct rift_s_tracker *t, struct rift_s_hm
  * due to bright LED pulses and a lot of light bleed */
 #define BLOB_PIXEL_THRESHOLD 0x60
 #define BLOB_THRESHOLD_MIN 0x80
+/* The factory focal length was measured in visible light. The lens focuses the controllers' infrared
+ * LEDs slightly longer; the Windows runtime adds the same half pixel for its controller tracking.
+ * Without it every LED ray is off by up to 0.25% of its angle and fits land several mm away. */
+#define IR_FOCAL_CORRECTION_PX 0.5f
 
 	struct rift_s_camera_calibration_block *camera_calibration = &hmd_config->camera_calibration;
 	struct t_constellation_camera_group *out = &t->constellation_calib;
@@ -409,6 +413,13 @@ rift_s_fill_constellation_calibration(struct rift_s_tracker *t, struct rift_s_hm
 	struct xrt_pose device_from_imu, imu_from_device;
 	math_pose_from_isometry(&hmd_config->imu_calibration.device_from_imu, &device_from_imu);
 	math_pose_invert(&device_from_imu, &imu_from_device);
+
+	/* Head tracking keeps the factory values: only the controller LEDs are infrared. */
+	struct rift_s_camera_calibration_block ir_calibration = *camera_calibration;
+	for (int i = 0; i < RIFT_S_CAMERA_COUNT; i++) {
+		ir_calibration.cameras[i].projection.fx += IR_FOCAL_CORRECTION_PX;
+		ir_calibration.cameras[i].projection.fy += IR_FOCAL_CORRECTION_PX;
+	}
 
 	out->cam_count = RIFT_S_CAMERA_COUNT;
 	for (int i = 0; i < RIFT_S_CAMERA_COUNT; i++) {
@@ -444,7 +455,7 @@ rift_s_fill_constellation_calibration(struct rift_s_tracker *t, struct rift_s_hm
 		    .P_imu_cam = P_imu_camcv,
 		    .slam_tracking_index = i,
 		    .roi = roi,
-		    .calibration = rift_s_get_cam_calib(&hmd_config->camera_calibration, cam_id),
+		    .calibration = rift_s_get_cam_calib(&ir_calibration, cam_id),
 		    .fisheye62_valid = true,
 		    .fisheye62_radial = {cam->distortion.k[0], cam->distortion.k[1], cam->distortion.k[2],
 		                         cam->distortion.k[3], cam->distortion.k[4], cam->distortion.k[5]},

@@ -1819,6 +1819,23 @@ TEST_CASE("Rift S offset accelerometer levels to optical tilt, learns its offset
 	}
 }
 
+TEST_CASE("Rift S tilt recovers without optics after a startup in mid swing")
+{
+	// play-minute log, left controller: the 250 ms startup average fell into a swing and was 112
+	// degrees off. The optical search uses this tilt as a prior, so nothing could correct it.
+	FusionRig rig({-0.1f, 0.1f, 0.0f});
+	rig.truth = quat_from_axis_deg({0.4f, 0, 1}, 25);
+	rig.run(200, {0, 0, 0}, false);
+	REQUIRE(rig.ctrl.gravity_initialized);
+	const xrt_quat wrong = quat_from_axis_deg({1, 0, 0.2f}, 112);
+	math_quat_rotate(&wrong, &rig.ctrl.fusion.rot, &rig.ctrl.fusion.rot);
+	rig.ctrl.accel_offset = true; // what a moving startup sets
+	rig.ctrl.fusion.flags &= ~M_IMU_3DOF_USE_GRAVITY_DUR_20MS;
+	REQUIRE(rig.tilt_error() > 90.0f);
+	for (int i = 0; i < 8; i++) // 4 s of turning back and forth, no optical fits
+		rig.run(250, {i % 2 ? 2.0f : -2.0f, 0.5f, 0.3f}, false);
+	CHECK(rig.tilt_error() < 5.0f);
+}
 TEST_CASE("Rift S accurate accelerometer keeps gravity levelling with optical tilt")
 {
 	// r14 worn log, left controller: startup 9.88 m/s^2, bias about 0.1 m/s^2.

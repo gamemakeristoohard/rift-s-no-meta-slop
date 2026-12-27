@@ -275,6 +275,10 @@ struct rift_s_controller
 	struct xrt_vec3 gravity_accel_sum;
 	struct xrt_vec3 gravity_gyro_sum;
 	float gravity_accel_scale;
+	//! Mean specific force over up to 3 s in the gyro-integrated world frame, for a startup in motion.
+	struct xrt_vec3 long_gravity;
+	float long_gravity_s;
+	timepoint_ns long_gravity_level_ns;
 
 	//! Offset for IMU pose from device (from json calibration)
 	struct xrt_pose P_device_imu;
