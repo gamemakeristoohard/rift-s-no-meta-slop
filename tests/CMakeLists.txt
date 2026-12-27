@@ -145,7 +145,7 @@ if(XRT_MODULE_CONSTELLATION_TRACKING)
 
 	add_executable(tests_constellation_blobs tests_constellation_blobs.cpp)
 	target_include_directories(tests_constellation_blobs PRIVATE ../src/xrt/tracking/constellation)
-	target_link_libraries(tests_constellation_blobs PRIVATE xrt-external-catch2 constellation_tracker)
+	target_link_libraries(tests_constellation_blobs PRIVATE xrt-external-catch2 constellation_tracker aux_math)
 	add_test(NAME tests_constellation_blobs COMMAND tests_constellation_blobs)
 
 	add_executable(tests_constellation_publication tests_constellation_publication.c)
