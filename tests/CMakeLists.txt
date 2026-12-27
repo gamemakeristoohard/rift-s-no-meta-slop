@@ -143,6 +143,11 @@ if(XRT_MODULE_CONSTELLATION_TRACKING)
 	target_link_libraries(tests_constellation PRIVATE xrt-external-catch2 constellation_tracker aux_math)
 	add_test(NAME tests_constellation COMMAND tests_constellation)
 
+	add_executable(tests_constellation_blobs tests_constellation_blobs.cpp)
+	target_include_directories(tests_constellation_blobs PRIVATE ../src/xrt/tracking/constellation)
+	target_link_libraries(tests_constellation_blobs PRIVATE xrt-external-catch2 constellation_tracker)
+	add_test(NAME tests_constellation_blobs COMMAND tests_constellation_blobs)
+
 	add_executable(tests_constellation_publication tests_constellation_publication.c)
 	target_include_directories(tests_constellation_publication PRIVATE ../src/xrt/tracking/constellation ${OpenCV_INCLUDE_DIRS})
 	target_link_libraries(tests_constellation_publication PRIVATE constellation_tracker aux_math aux_util_sink)
